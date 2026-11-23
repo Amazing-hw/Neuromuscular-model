@@ -10,9 +10,10 @@ import torch
 from lightning import LightningDataModule
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-from semg_fm.data.manifest import load_manifest
-from semg_fm.data.window_dataset import _canonical_signal_datasets
+from semg_fm.data.manifest import canonical_signal_datasets, h5_text, load_manifest
 from semg_fm.reproducibility import manifest_digest
+from .official_splits import _atomic_write, record_key
+from .release_ranges import pose_quality, pose_valid_mask, restrict_segments, signal_power
 from .protocol import TASKS, audit_frame, exclude_pose_counterparts, select_sessions, source_key
 
 
@@ -37,18 +38,37 @@ def prepare(root, manifest, destination, max_gap_samples=1.5, exclude_train_coun
     frame = audit_frame(load_manifest(manifest, root))
     if exclude_train_counterparts:
         frame = exclude_pose_counterparts(frame)
-    totals, records = {}, []
+    totals, records, quality = {}, [], {}
+    has_reference = 'release_split' in frame
     for i, row in enumerate(frame.to_dict('records')):
         path = row['resolved_path']
         with h5py.File(path, 'r') as h5:
-            signal, clock, rate = _canonical_signal_datasets(h5, row, path)
+            signal, clock, rate = canonical_signal_datasets(h5, row, path)
+            if has_reference and record_key(h5_text(h5.attrs.get('source_file', ''))) != record_key(row['source_file']):
+                raise ValueError(f'{path}: H5 source_file differs from the official release manifest')
             if len(signal) != int(row['sample_count']):
                 raise ValueError(f'{path}: manifest sample count mismatch')
             meta = json.loads(h5['meta/source_json'][()])
             attrs = meta.get('attributes', {})
-            if row['task_id'] == 'pose' and attrs.get('split', row['official_split']) != row['official_split']:
+            pose_assignment = row.get('release_split', row['official_split'])
+            if row['task_id'] == 'pose' and attrs.get('split', pose_assignment) != pose_assignment:
                 raise ValueError(f'{path}: pose official split differs from original source metadata')
-            row['segments'] = continuous_segments(clock[:], max_gap_samples/rate)
+            times = clock[:]
+            row['segments'] = continuous_segments(times, max_gap_samples/rate)
+            if row['selected_split'].startswith('excluded'):
+                row['segments'] = []
+            elif has_reference:
+                row['segments'] = restrict_segments(times, row['segments'], row['release_intervals'],
+                                                    meta.get('source_time_origin_s'))
+            key = str(row['task_id']) + '/' + row['selected_split']
+            metrics = quality.setdefault(key, dict(records=0, raw_samples=0, eligible_samples=0,
+                                                   gaps=0, pose_valid_frames=0, pose_records_without_ik=0))
+            metrics['records'] += 1
+            metrics['raw_samples'] += len(signal)
+            delta = np.diff(times)
+            metrics['gaps'] += int(np.count_nonzero((delta <= 0) | (delta > max_gap_samples/rate)))
+            eligible = sum(b-a for a,b in row['segments'])
+            metrics['eligible_samples'] += eligible
             row['budget_session'] = str(attrs.get('session') or attrs.get('session_name') or row['session_id'])
             row['generalization'] = str(attrs.get('generalization', 'unknown'))
             row['stage'] = str(attrs.get('stage', 'unknown'))
@@ -57,21 +77,37 @@ def prepare(root, manifest, destination, max_gap_samples=1.5, exclude_train_coun
                 if label is None or label.ndim != 2 or label.shape[0] != len(signal):
                     raise ValueError(f'{path}: pose labels are not sample-aligned')
                 row['output_dim'] = int(label.shape[1])
+                valid_count, has_ik = pose_quality(h5, row['segments'])
+                metrics['pose_valid_frames'] += valid_count
+                metrics['pose_records_without_ik'] += int(not has_ik)
             if row['selected_split'] == 'train':
                 rms = np.asarray(h5['meta/quality/channel_rms'], dtype=np.float64)
                 if rms.shape != (16,) or not np.isfinite(rms).all() or (rms < 0).any():
                     raise ValueError(f'{path}: invalid cached RMS statistics')
                 count = len(signal)*16
                 square, n = totals.get(source_key(row), (0., 0))
-                totals[source_key(row)] = (square + float(np.square(rms).sum())*len(signal), n+count)
+                if eligible < len(signal):
+                    # Full-record RMS includes samples outside the official time partitions.
+                    sum_square, count = signal_power(signal, row['segments'])
+                else:
+                    sum_square = float(np.square(rms).sum()) * len(signal)
+                if count:
+                    totals[source_key(row)] = (square + sum_square, n + count)
         row.pop('resolved_path')
         records.append(row)
         if (i+1) % 2000 == 0:
             print(f'Prepared {i+1}/{len(frame)} records', flush=True)
+    expected_sources = {source_key(row) for row in records if row['selected_split'] == 'train'}
+    if expected_sources.difference(totals):
+        raise ValueError('An official train source has zero eligible samples')
+    for key, metrics in quality.items():
+        metrics['eligible_hours'] = metrics['eligible_samples'] / 2000 / 3600
+        if key.startswith('pose/') and metrics['eligible_samples']:
+            metrics['pose_valid_fraction'] = metrics['pose_valid_frames'] / metrics['eligible_samples']
     scales = {key: math.sqrt(square/n) for key, (square, n) in totals.items()}
     if not scales or any(not np.isfinite(x) or x <= 0 for x in scales.values()):
         raise ValueError('train-only source RMS must be finite and positive')
-    result = dict(version=1, manifest_sha256=manifest_digest(manifest), max_gap_samples=max_gap_samples,
+    result = dict(version=3, quality=quality, split_policy='official_release' if has_reference else 'manifest_assignments', manifest_sha256=manifest_digest(manifest), max_gap_samples=max_gap_samples,
                   exclude_train_counterparts=exclude_train_counterparts,
                   scales=scales, records=records,
                   split_counts=frame.groupby(['task_id', 'selected_split']).size().to_dict())
@@ -81,7 +117,7 @@ def prepare(root, manifest, destination, max_gap_samples=1.5, exclude_train_coun
                             'No automatic electrode order, polarity or left/right canonicalization.']
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(json.dumps(result, indent=2), encoding='utf-8')
+    _atomic_write(destination, lambda stream: json.dump(result, stream, indent=2))
     return result
 
 
@@ -130,8 +166,8 @@ class TransferWindows(Dataset):
             # SSL never loads labels from any of the five tasks.
             if self.supervised:
                 y = np.asarray(h5['labels/joint_angles'][start:stop], dtype=np.float32)
-                valid = np.asarray(h5['labels/no_ik_failure'][start:stop], dtype=bool) if 'labels/no_ik_failure' in h5 else np.ones(self.window, bool)
-                valid &= np.isfinite(y).all(-1)
+                ik = h5.get('labels/no_ik_failure')
+                valid = pose_valid_mask(y, ik[start:stop] if ik is not None else None)
                 item.update(target=torch.from_numpy(np.nan_to_num(y)), target_mask=torch.from_numpy(valid))
         return item
 
@@ -242,6 +278,11 @@ class TransferDataModule(LightningDataModule):
         self.summary = {split: ds.coverage() for split, ds in self.datasets.items()}
         if 'train' in self.datasets:
             mixture = MixtureBatches(self.datasets['train'], c['batch_size'], c['batches_per_epoch'], c['source_alpha'], self.seed)
+            if ssl:
+                expected = {source_key(record) for record in self.datasets['train'].records}
+                missing = sorted(expected.difference(mixture.groups))
+                if missing:
+                    raise ValueError(f'No full train windows for requested sources: {missing}')
             self.summary['sampling_probabilities'] = dict(zip(mixture.groups, mixture.probabilities.tolist()))
         self.summary['selected_sessions'] = sorted({r['budget_session'] for ds in self.datasets.values() for r in ds.records if r['selected_split'] == 'train'})
 

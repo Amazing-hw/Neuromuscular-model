@@ -58,13 +58,21 @@ class TransferEncoder(nn.Module):
 
 class PoseDecoder(nn.Module):
     """Window-local recurrent regression; never consumes true initial pose."""
-    def __init__(self, d_model, output_dim=20, hidden_dim=256):
+    def __init__(self, d_model, output_dim=20, hidden_dim=256, recurrent_precision='legacy_autocast'):
         super().__init__()
+        if recurrent_precision not in ('legacy_autocast', 'parameter_dtype'):
+            raise ValueError(f'unknown recurrent_precision: {recurrent_precision!r}')
+        self.recurrent_precision = recurrent_precision
         self.gru = nn.GRU(d_model, hidden_dim, batch_first=True)
         self.angle = nn.Linear(hidden_dim, output_dim)
 
     def forward(self, z, sample_count, patch_samples):
-        h, _ = self.gru(z)  # State resets at each independent window.
+        # Older cuDNN RNN autocast kernels use FP16 even under BF16 autocast.
+        if self.recurrent_precision == 'parameter_dtype':
+            with torch.autocast(z.device.type, enabled=False):
+                h, _ = self.gru(z.to(self.gru.weight_ih_l0.dtype))
+        else:
+            h, _ = self.gru(z)
         tokens = self.angle(h)
         clock = torch.arange(sample_count, device=z.device)
         index = torch.div(clock + 1, patch_samples, rounding_mode='floor') - 1
@@ -84,18 +92,73 @@ def signal_targets(emg, patch_samples, spectral_bins=8):
     return torch.cat((torch.log1p(bands), torch.log1p(rms)), -1)
 
 
-def make_mask(batch, tokens, device, ratio=.5, block_tokens=3, generator=None):
-    if not 0 < ratio < 1 or tokens < 2 or block_tokens < 1:
-        raise ValueError('mask needs 0 < ratio < 1, at least two tokens and positive block_tokens')
-    # Temporal spans plus contiguous arcs: an arc is not a cyclic augmentation.
+def _legacy_mask(batch, tokens, device, ratio, block_tokens, generator):
+    """Preserve the original objective when replaying a legacy SSL run."""
     coarse = torch.rand(batch, math.ceil(tokens/block_tokens), 16, device=device, generator=generator)
     mask = coarse.repeat_interleave(block_tokens, 1)[:, :tokens] < ratio
     starts = torch.randint(16, (batch,), device=device, generator=generator)
     arc = ((torch.arange(16, device=device)[None] - starts[:, None]) % 16) < 3
     mask |= arc[:, None]
-    mask[:, 0] = False  # Always provide a prefix for causal reconstruction.
+    mask[:, 0] = False
     mask[:, 1, 0] = True
     return mask
+
+
+def _time_ranks(batch, eligible, block_tokens, device, generator):
+    """Shuffle contiguous temporal blocks, with a random grid offset per window."""
+    width = min(block_tokens, eligible)
+    offset = torch.randint(width, (batch, 1), device=device, generator=generator)
+    position = torch.arange(eligible, device=device)[None, :]
+    blocks = (offset + position) // width
+    num_blocks = math.ceil((eligible + width - 1) / width)
+    priorities = torch.rand(batch, num_blocks, device=device, generator=generator)
+    # Stable ordering keeps cells of each chosen block contiguous when a partial
+    # final block is needed to attain the exact budget.
+    order = priorities.gather(1, blocks).argsort(dim=1, stable=True)
+    return order.argsort(dim=1)
+
+
+def make_mask(batch, tokens, device, ratio=.5, block_tokens=3, generator=None, *, policy='legacy'):
+    """Hide an equal number of electrode-time cells for all structured ablations.
+
+    The budget rounds ratio * tokens to whole time tokens, reserving a visible
+    prefix and at least one visible electrode per partial time step. Each mixed
+    mask spends roughly half its budget on times with all electrodes hidden.
+    """
+    if not 0 < ratio < 1 or tokens < 2 or block_tokens < 1 or batch < 1:
+        raise ValueError('mask needs a nonempty batch, 0 < ratio < 1, at least two tokens and positive block_tokens')
+    if policy == 'legacy':
+        return _legacy_mask(batch, tokens, device, ratio, block_tokens, generator)
+    if policy not in ('temporal', 'channel', 'mixed'):
+        raise ValueError(f'unknown mask policy {policy!r}')
+    if tokens < 3:
+        raise ValueError('structured mask ablations require at least three tokens including the visible prefix')
+
+    eligible = tokens - 1
+    channels = 16
+    max_budget = eligible * (channels - 1) // channels
+    budget = min(max(1, math.floor(tokens * ratio + .5)), max_budget)
+    if policy == 'mixed' and budget == 1:
+        # One token-equivalent cannot provide both a full span and an arc.
+        full_times = torch.randint(2, (batch, 1), device=device, generator=generator)
+    else:
+        count = {'temporal': budget, 'channel': 0, 'mixed': budget // 2}[policy]
+        full_times = torch.full((batch, 1), count, device=device, dtype=torch.long)
+
+    ranks = _time_ranks(batch, eligible, block_tokens, device, generator)
+    temporal = ranks < full_times
+    # Divide the rest of the cell budget over the remaining times. Neighboring
+    # electrodes in each arc are contiguous even across the 15 -> 0 boundary.
+    remaining_cells = channels * (budget - full_times)
+    remaining_times = eligible - full_times
+    width = remaining_cells // remaining_times
+    extra = ranks - full_times < remaining_cells % remaining_times
+    arc_width = width + extra.long()
+    start = torch.randint(channels, (batch, 1, 1), device=device, generator=generator)
+    offset = (torch.arange(channels, device=device) - start) % channels
+    selected = temporal[..., None] | (offset < arc_width[..., None])
+    prefix = torch.zeros(batch, 1, channels, device=device, dtype=torch.bool)
+    return torch.cat((prefix, selected), dim=1)
 
 
 def masked_signal_loss(prediction, target, mask):

@@ -16,9 +16,20 @@ def audit_frame(frame):
     official = frame.official_split.astype(str).str.strip()
     fallback = frame['split'].astype(str).str.strip() if 'split' in frame else official
     frame['selected_split'] = official.where(official.isin(['train', 'val', 'test']), fallback)
-    if not frame.selected_split.isin(['train', 'val', 'test']).all():
-        raise ValueError('unassigned split: run make_splits for external sources first')
-    if not official[frame.task_id == 'pose'].isin(['train', 'val', 'test']).all():
+    has_reference = 'release_split' in frame
+    if has_reference:
+        required = {'release_intervals', 'release_reference_sha256'}
+        if not required.issubset(frame.columns):
+            raise ValueError('Incomplete release overlay, rebuild with official_splits')
+        digests = frame.release_reference_sha256.astype(str)
+        if not digests.str.fullmatch('[0-9a-f]{64}').all() or (frame.groupby('task_id').release_reference_sha256.nunique() != 1).any():
+            raise ValueError('Inconsistent official reference digests')
+        frame['selected_split'] = frame.release_split
+    allowed = ['train', 'val', 'test', 'excluded_release'] if has_reference else ['train', 'val', 'test']
+    if not frame.selected_split.isin(allowed).all():
+        raise ValueError('unassigned split: build the official release overlay with semg_fm.pose_transfer.official_splits')
+    pose_split = frame.selected_split if has_reference else official
+    if not pose_split[frame.task_id == 'pose'].isin(['train', 'val', 'test']).all():
         raise ValueError('pose requires official train/val/test assignments; do not invent a new split')
     if not np.isclose(frame.sample_rate_hz.astype(float), 2000).all():
         raise ValueError('pose_transfer requires 2000 Hz; explicit resampling is needed for other rates')
@@ -31,7 +42,7 @@ def audit_frame(frame):
         values = frame[field].astype(str)
         if not values.str.fullmatch('[a-fA-F0-9]{64}').all():
             raise ValueError(f'{field} must contain real SHA256 hashes')
-        if (frame.groupby(field).selected_split.nunique() > 1).any():
+        if (frame.groupby(values.str.lower()).selected_split.nunique() > 1).any():
             raise ValueError(f'{field} overlaps train/val/test: possible data leakage')
     groups = ['dataset_id', 'subject_id', 'session_id']
     external = frame[frame.task_id != 'pose']

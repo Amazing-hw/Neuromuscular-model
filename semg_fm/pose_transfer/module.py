@@ -21,7 +21,8 @@ class TransferModule(LightningModule):
     def __init__(self, model_config, mode='pose', output_dim=20, hidden_dim=256,
                  learning_rate=3e-4, weight_decay=.01, warmup_steps=1000, max_steps=20000,
                  spectral_bins=8, mask_ratio=.5, block_tokens=3, artifact_hash='',
-                 experiment='A', export_predictions=False, run_dir='.', run_contract=None):
+                 experiment='A', export_predictions=False, run_dir='.', run_contract=None, mask_policy='legacy',
+                 recurrent_precision='legacy_autocast'):
         super().__init__()
         self.save_hyperparameters()
         if mode not in ('ssl', 'pose') or max_steps < 1 or not 0 <= warmup_steps < max_steps:
@@ -30,10 +31,11 @@ class TransferModule(LightningModule):
         if mode == 'ssl':
             self.reconstruction = nn.Linear(model_config['d_model'], 16*(spectral_bins+1))
         else:
-            self.decoder = PoseDecoder(model_config['d_model'], output_dim, hidden_dim)
+            self.decoder = PoseDecoder(model_config['d_model'], output_dim, hidden_dim, recurrent_precision)
             # Mask tokens are unused in supervised forward, so exclude from DDP.
             self.encoder.mask_token.requires_grad_(False)
-        self.register_buffer('metric_sums', torch.zeros(3, dtype=torch.float64), persistent=False)
+        # Per-rank accumulators must not participate in DDP buffer broadcasts.
+        self.metric_sums = None
         self.groups = {}
 
     def load_encoder(self, path):
@@ -50,6 +52,13 @@ class TransferModule(LightningModule):
         z = self.encoder(emg)
         return self.decoder(z, emg.shape[1], self.encoder.patch_samples)
 
+    def on_fit_start(self):
+        if self.hparams.run_contract is not None:
+            previous = self.hparams.run_contract.get('world_size')
+            if previous is not None and previous != self.trainer.world_size:
+                raise ValueError('resume world size differs from the original training run')
+            self.hparams.run_contract['world_size'] = self.trainer.world_size
+
     def on_train_epoch_start(self):
         # Lightning does not reliably discover custom batch samplers for set_epoch.
         self.trainer.train_dataloader.batch_sampler.set_epoch(self.current_epoch)
@@ -58,12 +67,14 @@ class TransferModule(LightningModule):
         x = batch['emg']
         if self.hparams.mode == 'ssl':
             target = signal_targets(x, self.encoder.patch_samples, self.hparams.spectral_bins)
-            mask = make_mask(x.shape[0], target.shape[1], x.device, self.hparams.mask_ratio, self.hparams.block_tokens)
+            mask = make_mask(x.shape[0], target.shape[1], x.device, self.hparams.mask_ratio,
+                             self.hparams.block_tokens, policy=self.hparams.mask_policy)
             z = self.encoder(x, mask)
             prediction = self.reconstruction(z).reshape_as(target)
             loss = masked_signal_loss(prediction, target, mask)
             self.log('train/latent_std', z.detach().float().flatten(0, 1).std(0, unbiased=False).mean(), sync_dist=True)
             self.log('train/masked_fraction', mask.float().mean(), sync_dist=True)
+            self.log('train/fully_masked_time_fraction', mask.all(-1).float().mean(), sync_dist=True)
         else:
             prediction, available = self(x)
             valid = batch['target_mask'] & available[None] & (batch['weight'][:, None] > 0)
@@ -77,7 +88,8 @@ class TransferModule(LightningModule):
         return loss
 
     def _reset_metrics(self):
-        self.metric_sums.zero_(); self.groups = {}
+        self.metric_sums = torch.zeros(3, dtype=torch.float64, device=self.device)
+        self.groups = {}
 
     def on_validation_epoch_start(self):
         self._reset_metrics()
@@ -93,8 +105,9 @@ class TransferModule(LightningModule):
         for meta, stats in zip(batch['metadata'], sums.detach().cpu()):
             if stats[2] <= 0:
                 continue
-            for field in ('subject_id', 'generalization', 'stage'):
-                key = field + ':' + str(meta[field])
+            keys = [field + ':' + str(meta[field]) for field in ('subject_id', 'generalization', 'stage')]
+            keys.append(f"generalization_subject:{meta['generalization']}:{meta['subject_id']}")
+            for key in keys:
                 self.groups[key] = self.groups.get(key, torch.zeros(3, dtype=torch.float64)) + stats
         if export and self.hparams.export_predictions:
             output = Path(self.hparams.run_dir)/'predictions'/f'rank-{self.global_rank}'
@@ -103,6 +116,7 @@ class TransferModule(LightningModule):
             metadata = [m for m,k in zip(batch['metadata'], keep.tolist()) if k]
             # Stream per batch: do not retain the entire test corpus in RAM.
             np.savez_compressed(output/f'batch-{batch_idx:06d}.npz',
+                                checkpoint_sha256=self.evaluated_sha256,
                                 prediction_rad=prediction[keep].float().cpu().numpy(),
                                 target_rad=batch['target'][keep].float().cpu().numpy(),
                                 valid=valid[keep].cpu().numpy(), metadata=json.dumps(metadata))
@@ -117,6 +131,9 @@ class TransferModule(LightningModule):
         total = self.metric_sums.clone()
         if distributed():
             dist.all_reduce(total)
+        # Lightning probes only a prefix before fit; it can contain only failed IK frames.
+        if stage == 'val' and self.trainer.sanity_checking and total[2] == 0:
+            return
         result = angular_metrics(total)
         for key in ('mae_deg', 'rmse_deg'):
             # Already globally reduced; do not average batch or rank RMSE values.
@@ -138,6 +155,11 @@ class TransferModule(LightningModule):
                 result['protocol'] = 'causal_patch_end_zero_order_hold; no_initial_pose; independent_windows; angular_only'
                 result['experiment'] = self.hparams.experiment
                 result['training_contract'] = self.hparams.run_contract
+                result['checkpoint_step'] = self.evaluated_step
+                result['checkpoint_sha256'] = self.evaluated_sha256
+                result['checkpoint_selection'] = self.checkpoint_selection
+                result['completed_fit_steps'] = self.completed_fit_steps
+                result['evaluation_precision'] = self.evaluation_precision
                 result['artifact_sha256'] = self.hparams.artifact_hash
                 result['official_fk_evaluation'] = False
                 result['data_coverage'] = self.trainer.datamodule.summary

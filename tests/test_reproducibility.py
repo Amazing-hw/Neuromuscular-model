@@ -25,6 +25,7 @@ def test_run_metadata_records_manifest_hash_and_execution_context(tmp_path):
     )
     metadata = json.loads(path.read_text(encoding="utf-8"))
 
+    assert len(metadata["source_sha256"]) == 64
     assert metadata["command"] == "pretrain"
     assert metadata["manifest"]["sha256"]
     assert metadata["effective_global_batch_size"] == 16

@@ -138,6 +138,12 @@ def test_complete_ssl_pose_evaluation_pipeline(transfer_root, tmp_path):
     result = json.loads((tmp_path/'eval/evaluation.json').read_text())
     # 3 windows × (200 - 19 unavailable samples), one invalid IK frame is in the unavailable prefix.
     assert result['valid_angle_count'] == 3*181*3
+    assert result['completed_fit_steps'] == 2
+    assert result['evaluation_precision'] == '32-true'
+    assert result['training_contract']['recurrent_precision'] == 'parameter_dtype'
+    assert result['checkpoint_selection'] == 'final_step'
+    from compare_pose_transfer import summarize
+    assert 'emg2pose' in summarize([tmp_path/'eval/evaluation.json'])
     assert result['training_contract']['pretrain_contract']['experiment']['sources'] == 'all'
     assert len(list((tmp_path/'eval/predictions/rank-0').glob('*.npz'))) == 2
 

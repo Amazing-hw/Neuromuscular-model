@@ -44,11 +44,26 @@ def effective_global_batch_size(data_config: Mapping[str, Any], trainer_config: 
     return batch_size * devices * accumulation
 
 
-def _git_commit() -> str | None:
+def _source_digest(root: Path) -> str:
+    """Identify shipped training code and configurations even after copying a ZIP."""
+    paths = [*root.glob("*.py"), *(root / "semg_fm").rglob("*.py"),
+             *(root / "semg_h5").glob("*.py"), *(root / "configs").rglob("*.yaml")]
+    digest = hashlib.sha256()
+    for path in sorted(paths, key=lambda p: p.relative_to(root).as_posix()):
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def _git_commit(root: Path) -> str | None:
     """Return the current commit when Git metadata is available, otherwise null."""
+    # Git otherwise walks upwards and may attribute an extracted archive to
+    # the unrelated repository containing it.
+    if not (root / ".git").exists():
+        return None
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=5
+            ["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=5
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -69,10 +84,12 @@ def write_run_metadata(
         raise ValueError(f"manifest does not exist: {manifest}")
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
+    project_root = Path(__file__).resolve().parents[1]
     metadata = {
         "command": str(command),
         "manifest": {"path": str(manifest.resolve()), "sha256": manifest_digest(manifest)},
-        "git_commit": _git_commit(),
+        "git_commit": _git_commit(project_root),
+        "source_sha256": _source_digest(project_root),
         "trainer": dict(trainer_config),
         "data": dict(data_config),
         "effective_global_batch_size": effective_global_batch_size(data_config, trainer_config),

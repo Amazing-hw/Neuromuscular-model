@@ -23,6 +23,9 @@ data:
   window_ms: 1000
   stride_ms: 500
   eval_window_ms: 5000
+  # Supervised trajectories cover the evaluation horizon.
+  pose_window_ms: ${data.eval_window_ms}
+  pose_stride_ms: ${data.pose_window_ms}
   batch_size: 16
   num_workers: 4
   batches_per_epoch: 1000
@@ -41,6 +44,7 @@ model:
 
 objective:
   spectral_bins: 8
+  mask_policy: mixed
   mask_ratio: 0.5
   block_tokens: 3
 optimizer:

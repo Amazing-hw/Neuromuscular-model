@@ -1,1 +1,1 @@
-"""Training configuration and models for the sEMG foundation model."""
+"""Multi-source sEMG pretraining and emg2pose transfer."""

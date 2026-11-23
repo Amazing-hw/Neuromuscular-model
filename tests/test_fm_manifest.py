@@ -1,7 +1,8 @@
+import h5py
 import pandas as pd
 import pytest
 
-from semg_fm.data.manifest import load_manifest
+from semg_fm.data.manifest import canonical_signal_datasets, load_manifest
 
 
 def test_manifest_resolves_records_and_preserves_task_ids(canonical_meta_root):
@@ -41,8 +42,9 @@ def test_manifest_rejects_directory_record_path(tmp_path):
         load_manifest(path, tmp_path)
 
 
-@pytest.mark.parametrize("record_path", ["C:/outside.h5", "../outside.h5"])
-def test_manifest_rejects_paths_outside_root(tmp_path, record_path):
+@pytest.mark.parametrize("absolute", [False, True])
+def test_manifest_rejects_paths_outside_root(tmp_path, absolute):
+    record_path = tmp_path.parent / "outside.h5" if absolute else "../outside.h5"
     path = tmp_path / "manifest.csv"
     columns = {
         "path": [record_path],
@@ -57,8 +59,6 @@ def test_manifest_rejects_paths_outside_root(tmp_path, record_path):
 
 
 def test_canonical_fixture_has_root_schema_attributes(canonical_meta_root):
-    import h5py
-
     with h5py.File(canonical_meta_root / "pose" / "pose_right.h5", "r") as h5:
         assert h5.attrs["schema_version"]
         assert h5.attrs["source_file"]
@@ -69,3 +69,35 @@ def test_canonical_fixture_has_root_schema_attributes(canonical_meta_root):
         assert h5["meta/quality/duration_s"][()] == pytest.approx(0.2995)
         assert h5["meta/quality/nan_count"][()] == 0
         assert h5["meta/quality/channel_rms"].shape == (16,)
+
+
+@pytest.fixture
+def pose_record(canonical_meta_root):
+    frame = load_manifest(canonical_meta_root / "manifest.csv", canonical_meta_root)
+    return frame.loc[frame.task_id == "pose"].iloc[0].to_dict()
+
+
+@pytest.mark.parametrize(("name", "dtype", "expected"), [
+    ("emg", "float64", "float32"),
+    ("time_s", "float32", "float64"),
+])
+def test_record_rejects_noncanonical_signal_dtypes(pose_record, name, dtype, expected):
+    path = pose_record["resolved_path"]
+    with h5py.File(path, "r+") as h5:
+        signal = h5["signal"]
+        values = signal[name][:].astype(dtype)
+        del signal[name]
+        signal.create_dataset(name, data=values)
+        with pytest.raises(ValueError, match=expected):
+            canonical_signal_datasets(h5, pose_record, path)
+
+
+def test_record_rejects_missing_or_mismatched_root_attribute(pose_record):
+    path = pose_record["resolved_path"]
+    with h5py.File(path, "r+") as h5:
+        del h5.attrs["dataset_id"]
+        with pytest.raises(ValueError, match="lacks required root attributes: dataset_id"):
+            canonical_signal_datasets(h5, pose_record, path)
+        h5.attrs["dataset_id"] = "another-dataset"
+        with pytest.raises(ValueError, match="dataset_id does not match manifest"):
+            canonical_signal_datasets(h5, pose_record, path)
