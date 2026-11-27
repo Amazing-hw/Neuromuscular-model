@@ -1,0 +1,12 @@
+# Same canonical H5 and frozen v3 split/index used by the previous server study.
+# Export EMG_WORK as the absolute path of the previous pose_study_work directory.
+output: ${EMG_WORK}/results-emg2pose-full-pass
+data:
+  root: /media/SSD6/personal/emgfmdata
+  manifest: ${EMG_WORK}/splits.release.v3.csv
+  prepared: ${EMG_WORK}/pose_transfer_release.v3.json
+  gni_clock: auto
+# Other defaults come from configs/pipeline.yaml. Set devices to your allocation.
+training:
+  trainer:
+    devices: 3
