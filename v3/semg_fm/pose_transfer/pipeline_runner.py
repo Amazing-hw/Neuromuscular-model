@@ -1,0 +1,332 @@
+"""Execute and reuse individual jobs in the end-to-end study."""
+import gc
+import hashlib
+import json
+import os
+import pickle
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from uuid import uuid4
+
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+from semg_fm.config import aligned_window_samples, validate_devices
+from .validation_selection import _pose_suffix, _rank_candidates
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding='utf8'))
+
+
+def _write(path, value):
+    """Publish configuration, receipts and reports only after a complete write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(value.encode('utf8'))
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
+
+
+def _short_float(value):
+    return str(float(value)).removesuffix('.0')
+
+
+def _readable_checkpoint(path):
+    """A truncated Lightning save cannot resume. Preserve the failed attempt."""
+    if not path.is_file():
+        return False
+    import torch
+    try:
+        saved = torch.load(path, map_location='cpu', weights_only=False)
+    except (EOFError, OSError, RuntimeError, pickle.UnpicklingError):
+        return False
+    return isinstance(saved, dict) and {'state_dict', 'hyper_parameters', 'global_step'} <= saved.keys()
+
+
+class StudyRunner:
+    def __init__(self, cfg, inputs, *, plan=False):
+        self.cfg = cfg
+        self.study = cfg['study']
+        self.output = Path(cfg['output'])
+        self.root, self.manifest, self.prepared = map(Path, inputs)
+        self.plan = plan
+        self._hashes = {}
+        self.base = {}
+        training = cfg['training']
+        if not isinstance(training, dict) or training.get('output_dim', 20) != 20:
+            raise ValueError('emg2pose training requires a mapping and 20 joint angles')
+        if set(training) - {'trainer', 'model', 'optimizer', 'data', 'hidden_dim', 'output_dim', 'objective', 'export_predictions'}:
+            raise ValueError('unknown section in training')
+        if set(training.get('data', {})) - {'batch_size', 'num_workers', 'batches_per_epoch', 'window_ms', 'stride_ms',
+                'pose_window_ms', 'pose_stride_ms', 'eval_window_ms'}:
+            raise ValueError('training.data accepts window and loader settings only')
+        if set(training.get('objective', {})) - {'mask_policy', 'mask_ratio', 'spectral_bins', 'block_tokens'}:
+            raise ValueError('training.objective accepts shared reconstruction settings only')
+        trainer = training['trainer']
+        validate_devices(trainer['devices'])
+        if type(trainer['devices']) is not int or trainer.get('num_nodes', 1) != 1:
+            raise ValueError('use an explicit device count on one node')
+        for key in ('limit_train_batches', 'limit_val_batches', 'limit_test_batches'):
+            cap = trainer.get(key)
+            if cap is not None and not (type(cap) is float and cap == 1.0):
+                raise ValueError(f'{key} would truncate study data')
+        if any(trainer.get(k) for k in ('fast_dev_run', 'overfit_batches', 'barebones', 'max_time')):
+            raise ValueError('use complete training, validation and test loaders')
+        if {'max_epochs','max_steps','callbacks','default_root_dir','use_distributed_sampler'} & set(trainer):
+            raise ValueError('the pipeline controls stopping, checkpointing and the distributed sampler')
+        with initialize_config_dir(version_base='1.3', config_dir=str(ROOT/'configs')):
+            for arm in 'ABCD':
+                base = compose(config_name='pose_transfer', overrides=[f'transfer_experiment@experiment={arm}'])
+                OmegaConf.set_struct(base, False)
+                self.base[arm] = OmegaConf.merge(base, training)
+        config = self.base['C']
+        patch_samples = config.model.patch_samples
+        ssl_samples = aligned_window_samples('window_ms', config.data.window_ms, patch_samples)
+        aligned_window_samples('eval_window_ms', config.data.eval_window_ms, patch_samples)
+        aligned_window_samples('pose_window_ms', config.data.pose_window_ms, patch_samples)
+        if self.study['optimize']:
+            from .model import spectral_target_layout
+            # The C long-window candidates run after the baseline matrix. Check
+            # their actual worker geometry before scheduling any training.
+            spectral_target_layout('wide100', patch_samples, ssl_samples)
+        self.default_lr = float(self.base['A'].optimizer.learning_rate)
+        warmup = self.base['A'].optimizer.warmup_steps
+        limits = [self.study['pose_steps'], *(c[0] for c in self.study['tune_steps_lrs'])]
+        if self.study['fixed_compute']:
+            limits.append(self.study['fixed_ssl_steps'])
+        if warmup < 0 or min(limits) <= warmup:
+            raise ValueError('all fixed update budgets must exceed optimizer.warmup_steps')
+        self.identity = {}
+        if not plan:
+            code = hashlib.sha256()
+            # Only inputs and implementation that affect a training job enter its identity.
+            for p in [ROOT/'pose_transfer.py', ROOT/'semg_fm/config.py', ROOT/'semg_fm/data/manifest.py',
+                      *(Path(__file__).parent/f'{n}.py' for n in ('data','model','module','protocol','release_ranges'))]:
+                code.update(p.name.encode() + bytes.fromhex(self.digest(p)))
+            self.identity = dict(code=code.hexdigest(), manifest=self.digest(self.manifest), prepared=self.digest(self.prepared))
+
+    def digest(self, path):
+        path = Path(path)
+        stat = path.stat()
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        if key not in self._hashes:
+            h = hashlib.sha256()
+            with path.open('rb') as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    h.update(block)
+            self._hashes[key] = h.hexdigest()
+        return self._hashes[key]
+
+    def _base_dir(self, arm, objective, readout, external=1., fixed=False):
+        protocol = f'fixed-{self.study["fixed_ssl_steps"]}' if fixed else f'full-{self.study["ssl_epochs"]}ep'
+        base = self.output/'jobs'/protocol
+        if arm != 'A' and objective != 'reconstruction':
+            base /= objective
+        if external != 1.:
+            base /= 'external-' + _short_float(external)
+        if readout != 'direct':
+            base /= 'anchored-delta'
+        return base
+
+    def _artifacts(self, directory, stage):
+        if stage == 'evaluate':
+            result = _read(directory/'evaluation.json')
+            if (not result['full_test_loader'] or result.get('valid_angle_count', 0) <= 0
+                    or result['checkpoint_selection'] != 'best_val_subject_macro_mae_deg'):
+                raise ValueError(f'incomplete evaluation at {directory}')
+            paths = [directory/'evaluation.json']
+            if self.cfg['training'].get('export_predictions', False):
+                shards = sorted((directory/'predictions').glob('rank-*/batch-*.npz'))
+                if not shards:
+                    raise ValueError(f'missing prediction shards at {directory}')
+                paths.extend(shards)
+            return paths
+        summary = _read(directory/'fit_summary.json')
+        if not (summary['global_step'] == summary['planned_steps'] > 0):
+            raise ValueError(f'incomplete training at {directory}')
+        paths = [directory/'fit_summary.json', directory/'protocol.json', directory/'checkpoints/last.ckpt']
+        if stage == 'finetune':
+            best = summary['best_val_checkpoint']
+            if not best or Path(best).name != best:
+                raise ValueError(f'invalid validation checkpoint at {directory}')
+            checkpoint = directory/'checkpoints'/best
+            if self.digest(checkpoint) != summary['best_val_checkpoint_sha256']:
+                raise ValueError(f'validation checkpoint digest mismatch at {directory}')
+            paths.append(checkpoint)
+        elif summary.get('ssl_epochs') != summary.get('verified_epochs'):
+            raise ValueError(f'unverified SSL epochs at {directory}')
+        return paths
+
+    def _dispatch(self, c, directory):
+        if c['trainer']['devices'] == 1 and c['trainer']['accelerator'] == 'cpu':
+            from pose_transfer import execute
+            execute(OmegaConf.create(c), pipeline_worker=True)
+            gc.collect()
+        else:
+            # Lightning DDP re-executes this worker command. The parent study
+            # remains a single coordinator, including on partial GPU allocations.
+            # A single-rank wrapper can export LOCAL_RANK=0, which Lightning
+            # would otherwise interpret as an already launched DDP worker.
+            # Retain the scheduler allocation and CUDA_VISIBLE_DEVICES.
+            rank_env = {'LOCAL_RANK', 'LOCAL_WORLD_SIZE', 'WORLD_SIZE', 'RANK',
+                        'NODE_RANK', 'GROUP_RANK', 'MASTER_ADDR', 'MASTER_PORT'}
+            env = {k: v for k, v in os.environ.items() if k not in rank_env and not k.startswith('TORCHELASTIC_')}
+            subprocess.run([sys.executable, str(ROOT/'pose_transfer.py'), '--pipeline-worker',
+                            str(directory/'pipeline-worker.json')], cwd=ROOT, env=env, check=True)
+
+    def fit(self, stage, arm, seed, *, labels=1., external=1., objective='reconstruction',
+            readout='direct', fixed=False, steps=None, lr=None, selection_sha=None):
+        if arm not in self.base or stage not in ('pretrain','finetune','evaluate'):
+            raise ValueError('invalid study job')
+        if objective not in ('reconstruction','wide100','band100','forecast') or readout not in ('direct','anchored_delta'):
+            raise ValueError('invalid study recipe')
+        if arm == 'A':
+            if stage == 'pretrain':
+                raise ValueError('scratch has no SSL job')
+            objective = 'reconstruction'
+        if stage == 'pretrain':
+            readout, labels, steps, lr = 'direct', 1., None, None
+        steps = self.study['pose_steps'] if steps is None else steps
+        lr = self.default_lr if lr is None else lr
+        base = self._base_dir(arm, objective, readout, external, fixed)
+        run = base/arm/f'seed-{seed}'
+        ssl = self._base_dir(arm, objective, 'direct', external, fixed)/arm/f'seed-{seed}'/'ssl'
+        suffix = _pose_suffix(labels, steps, lr)
+        pose = run/f'pose-{suffix}'
+        directory = {'pretrain':ssl, 'finetune':pose, 'evaluate':run/(f'test-{suffix}' + ('-selected' if selection_sha else ''))}[stage]
+        if self.plan:
+            print(f'[plan] {stage} {directory}')
+            return directory
+
+        config = OmegaConf.merge(self.base[arm], {
+            'action':stage, 'seed':seed, 'label_fraction':labels, 'output_dir':str(directory), 'pose_readout':readout,
+            'validation_monitor': 'val/subject_macro_mae_deg',
+            'objective': {'spectral_target': objective if objective in ('wide100','band100') else 'patch'},
+            'data':{'root':str(self.root), 'manifest':str(self.manifest), 'prepared':str(self.prepared),
+                    'gni_clock':self.cfg['data']['gni_clock'],
+                    'ssl_sampling':'fixed_steps' if fixed else 'full_pass',
+                    'source_alpha':0. if fixed else .5, 'external_fraction':external, 'subset_seed':self.study['subset_seed']},
+            'ssl_epochs':self.study['ssl_epochs'], 'pretrain_steps':self.study['fixed_ssl_steps'],
+            'study_check_fixed_budget':fixed, 'experiment':{'finetune_steps':steps},
+            'optimizer':{'learning_rate':lr}})
+        if objective == 'forecast':
+            config.objective.forecast_weight = .25
+            config.objective.forecast_horizon = 5
+        c = OmegaConf.to_container(config, resolve=True)
+        deps = dict(self.identity)
+        if stage == 'finetune' and arm != 'A':
+            checkpoint = ssl/'checkpoints/last.ckpt'
+            c['init_encoder'] = str(checkpoint)
+            deps['ssl_checkpoint'] = self.digest(checkpoint)
+        if stage == 'evaluate':
+            summary = _read(pose/'fit_summary.json')
+            checkpoint = pose/'checkpoints'/summary['best_val_checkpoint']
+            deps['best_checkpoint'] = self.digest(checkpoint)
+            c.update(checkpoint=str(checkpoint), study_best_sha256=summary['best_val_checkpoint_sha256'])
+            if selection_sha is not None:
+                c['study_selection_sha256'] = selection_sha
+
+        recipe = hashlib.sha256(_json(dict(config=c, dependencies=deps)).encode()).hexdigest()
+        intent = directory/'pipeline-job.json'
+        done = directory/'pipeline-complete.json'
+        if intent.exists() and _read(intent)['recipe_sha256'] != recipe:
+            raise ValueError(f'different data, code or configuration at {directory}; choose a new output root')
+        if done.exists():
+            receipt = _read(done)
+            if receipt['recipe_sha256'] != recipe or not intent.is_file():
+                raise ValueError(f'job receipt mismatch at {directory}')
+            actual = {p.relative_to(directory).as_posix():self.digest(p) for p in self._artifacts(directory, stage)}
+            if actual != receipt['artifacts']:
+                raise ValueError(f'completed job artifacts have changed: {directory}')
+            print(f'[reuse] {directory}', flush=True)
+            return directory
+        directory.mkdir(parents=True, exist_ok=True)
+        if not intent.exists() and any(directory.iterdir()):
+            raise ValueError(f'unowned output directory: {directory}')
+        last = directory/'checkpoints/last.ckpt'
+        if intent.exists() and (directory/'run_metadata.json').exists():
+            # A worker can finish just before its coordinator is interrupted.
+            # Its terminal summary exists only after the final checkpoint save.
+            can_resume = stage != 'evaluate' and _readable_checkpoint(last)
+            if can_resume and (directory/'fit_summary.json').is_file():
+                try:
+                    paths = self._artifacts(directory, stage)
+                    recovered = {p.relative_to(directory).as_posix():self.digest(p) for p in paths}
+                except (ValueError, OSError, KeyError):
+                    pass  # An incomplete terminal summary still needs recovery.
+                else:
+                    _write(done, _json(dict(recipe_sha256=recipe, artifacts=recovered)))
+                    print(f'[recovered] {directory}', flush=True)
+                    return directory
+            if can_resume:
+                c.update(resume_from=str(last), init_encoder=None)
+                print(f'[resume] {last}', flush=True)
+            else:
+                # Keep an incomplete attempt for inspection. The new attempt
+                # must not inherit old evaluation shards or stale checkpoints.
+                archive = self.output/'interrupted'/uuid4().hex/directory.relative_to(self.output)
+                archive.parent.mkdir(parents=True)
+                directory.rename(archive)
+                directory.mkdir()
+        _write(intent, _json(dict(recipe_sha256=recipe)))
+        _write(directory/'pipeline-worker.json', _json(c))
+        print(f'[run] {stage} {directory}', flush=True)
+        self._dispatch(c, directory)
+        artifacts = {p.relative_to(directory).as_posix():self.digest(p) for p in self._artifacts(directory, stage)}
+        _write(done, _json(dict(recipe_sha256=recipe, artifacts=artifacts)))
+        return directory
+
+    def select(self, arm, labels, objective, readout, candidates, seeds):
+        if self.plan:
+            print(f'[plan] freeze {arm} labels={labels:g} using validation over {candidates}')
+            return (*candidates[0], 'planned')
+        base = self._base_dir(arm, objective, readout)
+        result = _rank_candidates(base, arm, labels, seeds, candidates)
+        path = base/arm/f'selection-{labels:g}.json'
+        if path.exists() and _read(path) != result:
+            raise ValueError(f'validation selection differs from frozen record: {path}')
+        if not path.exists():
+            _write(path, _json(result))
+        winner = result['selected']
+        return winner['steps'], winner['learning_rate'], self.digest(path)
+
+    def report(self, name, kind, inputs):
+        path = self.output/'reports'/(name if name.endswith('.md') else name + '.md')
+        if self.plan:
+            print(f'[plan] report {path}')
+            return path
+        if kind == 'scale-curve':
+            from .scale_comparison import scale_report
+            body = scale_report(inputs)
+        elif kind == 'rank-methods':
+            from .validation_methods import rank_methods
+            body = rank_methods(inputs)
+        elif kind == 'rank-spectrum':
+            from .validation_methods import rank_methods_with_winner
+            body, _ = rank_methods_with_winner(inputs, spectrum=True)
+        elif kind in ('forecast','pose-readout','patch-vs-wide100','wide100-vs-band100','patch-vs-band100'):
+            from .method_comparison import method_report
+            body = method_report(inputs, kind)
+        else:
+            from compare_pose_transfer import summarize
+            body = summarize(inputs, kind.replace('-', '_'))
+        if not path.exists() or path.read_text(encoding='utf8') != body:
+            _write(path, body)
+        return path

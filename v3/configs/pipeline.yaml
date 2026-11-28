@@ -1,0 +1,39 @@
+# Copy this file and edit paths. Relative paths resolve beside the copied YAML.
+output: /work/emg2pose-spectrum
+data:
+  root: /data/emg/canonical
+  # Existing official inputs. For raw data or fresh splits see README.md.
+  manifest: /data/emg/splits.release.v3.csv
+  prepared: /data/emg/pose_transfer_release.v4.json
+  raw: null
+  references: null
+  gni_clock: auto
+  allow_subset: false
+
+study:
+  seeds: [0, 1, 2]
+  label_fractions: [1.0, 0.1]
+  external_fractions: [0.1, 0.3, 1.0]
+  subset_seed: 0
+  ssl_epochs: 3
+  fixed_compute: true
+  fixed_ssl_steps: 40000
+  pose_steps: 20000
+  # Compare all three spectral targets on full-dose C using user-macro validation MAE.
+  # The encoder still emits one causal token every 20 ms for each downstream run.
+  optimize: true
+  # Same validation grid for every arm. Set [] for the fixed supervised recipe.
+  tune_steps_lrs: [[20000, 0.0003], [40000, 0.0001]]
+
+training:
+  trainer:
+    accelerator: gpu
+    devices: 3
+    precision: bf16-mixed
+    accumulate_grad_batches: 4
+  data:
+    batch_size: 16
+    num_workers: 4
+  optimizer:
+    learning_rate: 0.0003
+    warmup_steps: 1000
