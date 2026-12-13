@@ -1,0 +1,21 @@
+# Copy and edit paths. The same input matrix can start from raw data (docs/DATA.md).
+output: /work/results-emg2pose-v4
+data:
+  root: /data/emg/canonical
+  manifest: /data/emg/splits.release.v3.csv
+  prepared: /data/emg/pose_transfer_release.v3.json
+  gni_clock: auto
+study:
+  frontends: [waveform, spectral]
+  input_target: wide100
+  seeds: [0, 1, 2]
+  label_fractions: [1.0, 0.1]
+  external_fractions: [1.0]
+  ssl_epochs: 3
+  pose_steps: 20000
+  optimize: false
+  tune_steps_lrs: []
+  fixed_compute: false
+training:
+  trainer:
+    devices: 3
