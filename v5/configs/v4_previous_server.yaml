@@ -1,0 +1,24 @@
+# Same canonical H5 and frozen v3 split/index used by the previous server study.
+# Export EMG_WORK as the absolute path of the previous pose_study_work directory.
+output: ${EMG_WORK}/results-emg2pose-v4
+data:
+  root: /media/SSD6/personal/emgfmdata
+  manifest: ${EMG_WORK}/splits.release.v3.csv
+  prepared: ${EMG_WORK}/pose_transfer_release.v3.json
+  gni_clock: auto
+study:
+  # Same reconstruction task, seeds, data and downstream budgets for both inputs.
+  frontends: [waveform, spectral]
+  input_target: wide100
+  seeds: [0, 1, 2]
+  label_fractions: [1.0, 0.1]
+  external_fractions: [1.0]
+  ssl_epochs: 3
+  pose_steps: 20000
+  optimize: false
+  tune_steps_lrs: []
+  fixed_compute: false
+# Other defaults come from configs/pipeline.yaml. Set devices to your allocation.
+training:
+  trainer:
+    devices: 3

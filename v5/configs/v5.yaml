@@ -1,0 +1,30 @@
+# Copy and edit paths. The same input matrix can start from raw data (docs/DATA.md).
+output: /work/results-emg2pose-v5-roll1
+data:
+  root: /data/emg/canonical
+  manifest: /data/emg/splits.release.v3.csv
+  prepared: /data/emg/pose_transfer_release.v3.json
+  gni_clock: auto
+study:
+  # factorial compares both objectives independently. joint runs only the combined recipe.
+  motion_study: factorial
+  # Shift the entire window by a single channel with total probability p.
+  # Left p/2, unchanged 1-p, right p/2. Validation and test never roll.
+  ssl_roll_probability: 0.5
+  pose_roll_probability: 0.5
+  horizons: [1, 5]  # units of 20 ms
+  motion_weight: 0.25
+  delta_weight: 0.5
+  frontends: [spectral]
+  input_target: wide100
+  seeds: [0, 1, 2]
+  label_fractions: [1.0, 0.1]
+  external_fractions: [1.0]
+  ssl_epochs: 3
+  pose_steps: 20000
+  optimize: false
+  tune_steps_lrs: []
+  fixed_compute: false
+training:
+  trainer:
+    devices: 3
