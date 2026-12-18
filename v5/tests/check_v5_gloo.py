@@ -22,10 +22,12 @@ CASES = ('padded_rank', 'uneven_masks')
 class LossStep(nn.Module):
     """Expose training_step as the forward hook used by PyTorch DDP."""
 
-    def __init__(self, mode, rank=None):
+    def __init__(self, mode, rank=None, hybrid=False):
         super().__init__()
         torch.manual_seed(813)
         config = dict(patch_samples=40, channel_dim=4, d_model=16, depth=1, heads=2, dropout=0.)
+        if hybrid:
+            config.update(spectral_fusion=True, ring_attention=True, multiscale=True)
         if mode == 'pose':
             options = dict(pose_loss={'delta_weight': .5, 'delta_horizons': [1, 5]})
         else:
@@ -105,16 +107,17 @@ def measure(model, mode, case, rank=None):
 def worker(rank, path):
     torch.set_num_threads(1)
     assert not dist.is_initialized()
-    reference = {(mode, case): measure(LossStep(mode), mode, case)
-                 for mode in MODES for case in CASES}
+    trials = [(mode, hybrid) for hybrid in (False, True) for mode in MODES]
+    reference = {(mode, hybrid, case): measure(LossStep(mode, hybrid=hybrid), mode, case)
+                 for mode, hybrid in trials for case in CASES}
     store = dist.FileStore(path, WORLD)
     dist.init_process_group('gloo', store=store, rank=rank, world_size=WORLD, timeout=timedelta(seconds=45))
     try:
-        for mode in MODES:
-            ddp = DistributedDataParallel(LossStep(mode, rank), device_ids=None)
+        for mode, hybrid in trials:
+            ddp = DistributedDataParallel(LossStep(mode, rank, hybrid), device_ids=None)
             for case in CASES:
                 metrics, grads = measure(ddp, mode, case, rank)
-                expected, expected_grads = reference[mode, case]
+                expected, expected_grads = reference[mode, hybrid, case]
                 torch.testing.assert_close(metrics, expected, rtol=1e-5, atol=1e-6)
                 assert grads.keys() == expected_grads.keys()
                 for name, grad in grads.items():
@@ -122,7 +125,7 @@ def worker(rank, path):
                                                msg=lambda detail: f'{mode}/{case}/{name}: {detail}')
                 if rank == 0:
                     diff = max((grad - expected_grads[k]).abs().max().item() for k, grad in grads.items())
-                    print(f'{mode} {case} loss={metrics[0].item():.9g} '
+                    print(f'{mode} {case} hybrid={hybrid} loss={metrics[0].item():.9g} '
                           f'max_loss_diff={(metrics - expected).abs().max().item():.3g} '
                           f'grad_tensors={len(grads)} max_grad_diff={diff:.3g}', flush=True)
     finally:
@@ -132,4 +135,4 @@ def worker(rank, path):
 if __name__ == '__main__':
     with TemporaryDirectory(prefix='v5-gloo-') as folder:
         mp.spawn(worker, args=(str(Path(folder) / 'store'),), nprocs=WORLD, join=True)
-    print('PASS: two CPU/Gloo ranks agree with all four merged-batch references.')
+    print('PASS: two CPU/Gloo ranks agree with all eight base/hybrid merged-batch references.')

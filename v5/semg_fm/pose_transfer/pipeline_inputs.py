@@ -177,9 +177,10 @@ def _check_index(root, manifest, prepared, clock, verify_h5=True):
             or artifact.get('manifest_sha256') != _sha(manifest)):
         raise ValueError(f'Prepared index must match the official release manifest and counterpart exclusion: {prepared}')
     if version >= 4 and artifact.get('gni_clock') != clock:
-        raise ValueError(f'Prepared GNI clock differs from data.gni_clock: {prepared}')
+        raise ValueError(f"Prepared GNI clock={artifact.get('gni_clock')!r} differs from data.gni_clock={clock!r}. "
+                         f"Match the frozen index when reusing {prepared}.")
     if version == 3 and clock != 'auto':
-        raise ValueError('Frozen v3 index does not certify a new GNI clock policy')
+        raise ValueError('Frozen v3 index does not certify a new GNI clock policy. Set data.gni_clock=auto.')
     frame = load_manifest(manifest, root)
     if 'release_split' not in frame or set(frame.task_id) != set(CONVERTERS):
         raise ValueError('The study requires an official release manifest covering all five sources')

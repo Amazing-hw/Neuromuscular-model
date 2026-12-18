@@ -1,13 +1,14 @@
 # Same canonical H5 and frozen v3 split/index used by the previous server study.
 # Export EMG_WORK as the absolute path of the previous pose_study_work directory.
-output: ${EMG_WORK}/results-emg2pose-v5-roll1
+output: ${EMG_WORK}/results-emg2pose-v5-waveform-r2
 data:
   root: /media/SSD6/personal/emgfmdata
   manifest: ${EMG_WORK}/splits.release.v3.csv
   prepared: ${EMG_WORK}/pose_transfer_release.v3.json
   gni_clock: auto
 study:
-  # factorial compares both objectives independently. joint runs only the combined recipe.
+  # supervised: scratch A only. delta: reuse F0 for both G losses.
+  # factorial: all F/G combinations. joint: F1G1 only.
   motion_study: factorial
   # Shift the entire window by a single channel with total probability p.
   # Left p/2, unchanged 1-p, right p/2. Validation and test never roll.
@@ -16,7 +17,13 @@ study:
   horizons: [1, 5]  # units of 20 ms
   motion_weight: 0.25
   delta_weight: 0.5
-  frontends: [spectral]
+  frontends: [waveform]
+  spectral_control: true  # also run spectral scratch A, absolute-angle loss only
+  low_label_schedule:
+    steps: 4000
+    warmup_steps: 200
+    validation_interval: 125  # optimizer updates
+    encoder_lr_scale: 0.3333333333333333
   input_target: wide100
   seeds: [0, 1, 2]
   label_fractions: [1.0, 0.1]
@@ -29,4 +36,8 @@ study:
 # Other defaults come from configs/pipeline.yaml. Set devices to your allocation.
 training:
   trainer:
-    devices: 3
+    devices: 4  # 4 x 16 x 4 = 256. Or use --devices N to adjust accumulation.
+  data:
+    label_policy: sessions  # per_user keeps every eligible training subject
+    label_seed: 0           # null restores sampling by model seed
+    external_tasks: null    # null = all four. For ablations e.g. [typing]

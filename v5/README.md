@@ -1,124 +1,153 @@
-# v5 · 从腕部肌电预训练到 20 关节角回归
+# v5 · 从腕部肌电预训练到 emg2pose
 
-**研究问题**　在不提供真实初始姿态的 emg2pose 测试中，预测肌电活动的变化能否提高编码器的跨任务迁移能力？给同一条预测轨迹同时施加绝对角和角增量监督，能否进一步降低绝对角 MAE？
+用同一套 16 通道腕带的五类数据，检验跨任务预训练能否降低无真实初姿条件下的 20 关节绝对角 MAE。主实验使用波形输入，同时训练频谱纯监督基线。保留因果 Transformer、单向 GRU、20 ms 输出间隔和独立 5 秒测试窗。
 
-[方法、公式与原论文核对](docs/V5_METHOD.md) · [五源数据与转换](docs/DATA.md) · [原服务器配置](configs/previous_server.yaml) · [通用配置](configs/v5.yaml)
+[研究方法与损失函数](docs/V5_METHOD.md) · [实验设计与结果判读](docs/V5_EXPERIMENTS.md) · [五源数据说明](docs/DATA.md) · [原服务器配置](configs/previous_server.yaml) · [通用配置](configs/v5.yaml)
 
-## 先看实验设计
+## 新增实验　比较三种编码器改动
 
-沿用 v4 的单腕 16 通道、2 kHz、`spectral` 前端、因果 Transformer 和单向 GRU。直接输出绝对角，每 20 ms 更新一次，5 秒窗独立起始。真实初姿、未来 EMG、历史真值均不作为推理输入。所有组的下游架构完全一致。默认方案有两个可以独立检验的因素。
+要直接跑**时频双分支、环形电极注意力和多尺度时序编码**，请用 [结构实验配置](configs/architectures.yaml) 和 [完整操作说明](docs/V5_ARCHITECTURES.md)。五种默认结构各自包含 A/B/C/D，可扩展到全部八种组合。原服务器模板仍用于波形主线和损失消融。两套配置使用不同输出目录，共享原有 H5、CSV 和冻结索引。
 
-| 因素 | 关闭 | 开启 |
-|---|---|---|
-| F，预训练 | `wide100` 遮掩重建 | 保留重建，加 0.25 倍的 20 / 100 ms 肌电包络变化预测损失 |
-| G，监督训练 | 有效采样点的绝对角 MAE | 保留绝对角，加 0.5 倍的 20 / 100 ms 角增量 MAE 均值 |
+已按下节设置 `EMG_WORK` 且当前目录为 `v5` 时，以下示例用四张可见 GPU 运行到验证集。先确认数据根目录正确。原主线和结构实验可独立执行。
 
-F 只在预训练增加两个线性预测头，共 8,224 个参数，迁移时丢弃。G 比较同一条轨迹的有符号差分与真实差分，不增加推理参数。F1G1 表示二者都开启，F0G0 是使用同样移位增强的频谱基线。0.25 和 0.5 是实验起点，当前没有真实完整训练支持它们最优。
-
-| 组别 | 自监督预训练语料 | 下游 |
-|---|---|---|
-| A | 随机初始化 | 仅用 emg2pose 标注监督训练 |
-| B | emg2pose 训练集 EMG | emg2pose 微调 |
-| C | 打字、离散手势、手写、腕角的训练 EMG | emg2pose 微调 |
-| D | B 和 C 的全部训练 EMG | emg2pose 微调 |
-
-默认 `motion_study: factorial`。B、C、D 各有 F0G0、F0G1、F1G0、F1G1 四种条件，A 只有 G0 和 G1。每个种子有 6 个预训练任务，每档标注有 14 个下游模型。两种微调损失及两档标注共享对应的同一份 SSL 权重。完整遍历每个来源的合格训练窗，不按来源等量抽样。监督阶段各组使用相同训练步数上限。
-
-## 左右一格的电极移位增强
-
-[原服务器配置](configs/previous_server.yaml) 和 [通用配置](configs/v5.yaml) 默认在预训练和下游监督训练中开启。每个单腕窗口独立抽一次，左移一格 25%，原位 50%，右移一格 25%。循环移位只作用于 16 个电极的通道轴。整个窗口共用同一个偏移，原始 H5、姿态标签、手侧和时间戳不变。验证、测试与常规推理保持原始通道顺序，不增加推理次数。
-
-**已有服务器配置的迁移**　旧的 `study.local.yaml` 缺少这两个字段时，两阶段默认均为零，以便复核历史配置。沿用旧文件时保留数据路径、批量和卡数，仅更新顶层 `output` 并将下列两项并入已有的 `study`，避免重复定义 `study`。也可以复制新版模板到一个新文件。
-
-```yaml
-output: ${EMG_WORK}/results-emg2pose-v5-roll1
-study:
-  ssl_roll_probability: 0.5
-  pose_roll_probability: 0.5
+```bash
+python run_pipeline.py --config configs/architectures.yaml --devices 4 --plan &&
+python run_pipeline.py --config configs/architectures.yaml --devices 4 --check-data &&
+python run_pipeline.py --config configs/architectures.yaml --devices 4 --validation-only
 ```
 
-每个参数是发生移位的总概率 `p`，取值 0 到 1，左右各 `p/2`。所有监督组 A/B/C/D 都使用相同的 `pose_roll_probability`，所有自监督组 B/C/D 都使用相同的 `ssl_roll_probability`。`--plan`和 `--check-data` 的 `train_roll_probability` 会显示实际设置。
+比较结果写入 `$EMG_WORK/results-emg2pose-v5-architectures/reports/architecture_validation.md`。默认单种子用于筛选。若已固定实验方案，去掉 `--validation-only` 可按同一方案继续测试。需要更改结构列表、种子或预算时，指定新的 `--output`。
 
-| 对照 | 预训练 | 监督训练 | 目的 |
-|---|---:|---:|---|
-| R0 | 0.0 | 0.0 | 关闭增强，复核无移位设置 |
-| R1 | 0.0 | 0.5 | 检验只在监督阶段增强的效果 |
-| R2（默认） | 0.5 | 0.5 | 在 R1 基础上检验预训练增强的额外效果 |
+## 1　在原服务器直接运行
 
-对照使用各自的输出目录。设置为 1.0 时左右各半，所有训练窗都移位。用 `pose_transfer.py` 单独启动时这两个参数位于 Hydra 顶层，默认为零。加载预训练权重微调时，`ssl_roll_probability` 应与该权重的训练设置相同。旧版无移位字段的权重按 0.0 处理，可做 R1 初始化。R2 需要启用移位重新预训练。详见[方法说明](docs/V5_METHOD.md)。
+使用以前的 canonical H5、官方划分 CSV 和已冻结的预处理 JSON 即可。支持校验通过的 v3、v4 索引。无需改动旧数据或删除 v4 输出。把整个 `v5` 目录拷到服务器，在已经激活 PyTorch Lightning 和 Hydra 的环境中进入该目录。先核对以下三个路径。
 
-## 在原服务器运行
+| 输入 | 原服务器模板 |
+|---|---|
+| canonical H5 根目录 | `/media/SSD6/personal/emgfmdata` |
+| 官方划分 | `$EMG_WORK/splits.release.v3.csv` |
+| 冻结索引 | `$EMG_WORK/pose_transfer_release.v3.json` |
 
-已有 canonical H5、官方 CSV、冻结 JSON 时无需重新转换。版本号 v5 指代码，索引可继续使用 v3 或校验匹配的 v4。原有环境已激活时，只需把 `EMG_WORK` 指向 CSV 和 JSON 所在的绝对目录。也可以从原来能找到 `pose_study_work/run_env.sh` 的位置运行下列命令。
+旧服务器 v3 索引使用 `data.gni_clock: auto`。如复用 v4 索引，在配置副本中将 `data.gni_clock` 设置为索引 JSON 顶层的原值，详见[数据说明](docs/DATA.md)。无需修改 H5 或索引。
+
+使用 Python 3.10 或更高版本，正式训练默认要求支持 BF16 的 CUDA 设备。已有启动环境时，可先在项目父目录执行以下命令。也可以直接把 `EMG_WORK` 设为 CSV 和 JSON 所在目录的绝对路径。
 
 ```bash
 source pose_study_work/run_env.sh
 export EMG_WORK="$(cd "${WORK:-pose_study_work}" && pwd -P)"
-cd /path/to/v5
-export CUDA_VISIBLE_DEVICES=1,3,6
-cp -n configs/previous_server.yaml study.local.yaml
-"${PY:-python}" -c "import torch, lightning, hydra; print(torch.__version__, torch.version.cuda, torch.cuda.device_count(), torch.cuda.is_bf16_supported())"
+cd v5
 ```
 
-复制配置只做一次。根据机器修改 `study.local.yaml`。模板默认 H5 为 `/media/SSD6/personal/emgfmdata`，读取 `$EMG_WORK/splits.release.v3.csv` 和 `$EMG_WORK/pose_transfer_release.v3.json`，新写入 `$EMG_WORK/results-emg2pose-v5-roll1`。模板用单机 3 卡、每卡 16 窗、累积 4 次、BF16 混合精度，名义全局批量为 192。按实际分配修改 `training.trainer.devices` 与可见卡。单卡可设 `CUDA_VISIBLE_DEVICES=5` 和 `devices: 1`。由调度器分配 GPU 时沿用已有可见卡设置。
+如旧环境中没有这些包，先安装与本机 CUDA 驱动匹配的 PyTorch，再执行 `python -m pip install -r requirements-train.txt`。下列命令在 v5 内执行。`PY` 可以是已有环境的 Python 路径。假设分配的是 1、3、5、7 号卡，按实际编号替换。若调度器已指定可见卡，保留原变量。
 
 ```bash
-"${PY:-python}" run_pipeline.py --config study.local.yaml --plan
-"${PY:-python}" run_pipeline.py --config study.local.yaml --check-data
+export CUDA_VISIBLE_DEVICES=1,3,5,7
+PY="${PY:-python}"
+N="$("$PY" -c 'import torch; print(torch.cuda.device_count())')"
+"$PY" -c 'import torch, lightning, hydra; print(torch.__version__, torch.version.cuda, torch.cuda.device_count(), torch.cuda.is_bf16_supported())'
+test "$N" -ge 1 || { echo '未检测到 CUDA 设备'; exit 1; }
+cp -n configs/previous_server.yaml study.waveform.yaml
+CFG=study.waveform.yaml
+"$PY" run_pipeline.py --config "$CFG" --devices "$N" --plan
+"$PY" run_pipeline.py --config "$CFG" --devices "$N" --check-data
 ```
 
-- `--plan` 不读训练数据、不写作业。默认应列出 **18 个预训练、84 个监督训练、84 个测试和 10 份比较报告**。各项依次执行，每项使用已分配的全部卡。
-- `--check-data` 在 CPU 上核对已有清单、冻结索引、窗口覆盖和 B+C=D。每个来源抽取训练样例，检查输入、重建目标、包络变化目标有限性。检查训练和验证样例在每个时间尺度的有效角配对数。测试只查覆盖和窗口指纹，不算测试误差。该检查没有逐样本扫描全部数据。
-- 默认 1 秒 SSL 窗生成 `[50,16,40]` 的输入、`[10,16,9]` 的重建目标。对照历史完整索引时，原数据记录总数为 28,612，测试集 6,167 条记录、69,573 个 5 秒窗口、178 名用户、678 个会话。仅对同一份历史划分与过滤规则使用这些参考值。
+如果 H5 根目录或文件名不同，先编辑新复制的 `study.waveform.yaml`。`cp -n` 会保留已有文件。请使用新版模板，旧版配置可能仍指定 spectral 作为主输入。
 
-确认路径和卡数后，从同一环境启动一次。单节点只运行一个协调进程，Lightning 会负责派生工作进程，外层勿再套多进程 `torchrun`。
+- `--plan` 不训练、不读取数据、不写作业，打印有效批量、各标注档学习率、更新步数和每项作业路径。
+- `--check-data` 在 CPU 上检查索引、H5 头、每个来源的信号样例、B+C=D 窗口数、标注预算、泛化覆盖以及测试窗指纹。测试部分只核对几何和覆盖信息。它不会遍历所有信号值。原始数据模式需要先生成 CSV 及索引。
+- `--devices N` 支持单机 1–8 卡。1、2、4、8 卡有效全局批量为 256，3、6、7 卡为 252，5 卡为 250。参数同时调整每卡样本数、梯度累积次数和监督阶段的批次数，尽量保持验证间隔。严谨跨版本对照优先选 1、2、4、8 卡并核对旧日志。若自行设置批量和累积，不传 `--devices`，模板默认为 4 × 16 × 4。
+- 有效批量不同会改变每轮 SSL 更新数。恢复同一实验时始终使用相同卡数和配置。训练采用单个 Python 协调进程，由 Lightning 在可见卡上启动工作进程。不要再用 `torchrun` 或同时启动多个协调进程。
+- 多卡训练时，数据加载进程使用 `spawn`，避免在 NCCL 初始化后再派生进程时继承通信状态。默认每卡每个加载器有 4 个工作进程。若主机内存或 `/dev/shm` 紧张，可在配置副本中调低 `training.data.num_workers`，设为 0 时由训练进程直接读数据。
+- 本次修订更新了数据加载代码，作业会校验代码指纹。如果旧版已经启动过实验，请用原版续跑，或为新版指定新的 `--output`，保留旧结果。
+
+### 全量训练与评估
+
+上面的检查通过后，在同一终端执行。默认输出到 `$EMG_WORK/results-emg2pose-v5-waveform-r2`。
 
 ```bash
-"${PY:-python}" run_pipeline.py --config study.local.yaml
+"$PY" run_pipeline.py --config "$CFG" --devices "$N"
 ```
 
-中断后执行同一条命令。任务会核对数据、代码、配置及已完成产物摘要。全遍历 SSL 从已核验的完整轮次恢复。为避免多进程预取改变配对采样，未完成的微调归档到 `interrupted/`，从原初始化和种子重跑该项。已完成的其他任务会复用。改变代码、训练配置、卡数或研究范围时换一个新 `output`。
+默认三种子、两档标注共 **18 个预训练作业、90 个监督作业、90 个测试作业**，按顺序执行。每个种子含 6 个 SSL 权重，每档标注含 14 个波形条件和 1 个频谱 A。正式测试前统一冻结验证权重与计划。若尚未确定配方，先运行下一节的验证实验。
 
-## 按算力选择研究范围
+同一命令可以重复启动。完成的作业按身份与文件哈希复用，完整遍历 SSL 从已确认的轮次边界恢复。v5 中断的监督作业会保留原目录备份，再按相同种子从原始初始化重跑该作业。不同实验使用独立输出，切勿删除历史结果消除冲突。
 
-| 配置项 | 设置和用途 |
+## 2　先验证，再决定是否投入完整训练
+
+### 对齐纯监督基线
+
+两条命令分别复核 20k 步、3×10⁻⁴ 和 40k 步、1×10⁻⁴ 的配方。均关闭电极移位，使用全标注和绝对角监督，分别训练波形 A 和频谱 A。两套预设分别在主输出名后追加 `-baseline` 和 `-baseline-long`。
+
+```bash
+"$PY" run_pipeline.py --config "$CFG" --devices "$N" --preset baseline --validation-only
+"$PY" run_pipeline.py --config "$CFG" --devices "$N" --preset baseline-long --validation-only
+```
+
+两种验证指标各保存一份最佳权重。比较 `reports/validation.md` 里的元素加权和用户等权结果。默认正式测试仍按用户等权选权重。此处只复核监督配方，历史 v2 的 14.80° 需要同样的评估窗口和计权方式才有可比性。
+
+### 用原版 v4 编码器直接微调
+
+`V4` 应指向旧流水线输出根目录，包含 `jobs/full-3ep/waveform/wide100/{B,C,D}/seed-*/ssl` 和流水线完成记录。请只加载可信的本地检查点。旧结果只有报告或单独导出的模型参数时，不能使用该批量复用入口。
+
+```bash
+V4="$EMG_WORK/results-emg2pose-v4"
+"$PY" run_pipeline.py --config "$CFG" --devices "$N" --preset v4-delta --reuse-ssl "$V4" --check-data
+"$PY" run_pipeline.py --config "$CFG" --devices "$N" --preset v4-delta --reuse-ssl "$V4" --validation-only
+```
+
+这一预设读取 v4 不带移位的 F0 权重，微调启用移位，比较 G0 和 G1，并加入同样监督设置的频谱 A。三种子两档标注共检查 9 个 SSL 作业，新增 54 个监督作业，输出名追加 `-v4-delta`。预训练数据索引、来源、目标、掩码、主干、种子、轮数、移位概率和文件完整性都需匹配。缺失或不匹配会报错，不会静默重训。v4 权重不能代替 F1 或启用了预训练移位的权重。
+
+### 只训练与验证
+
+```bash
+"$PY" run_pipeline.py --config "$CFG" --devices "$N" --validation-only
+```
+
+只写验证结果和冻结计划，不启动测试。确定方案后用相同参数去掉 `--validation-only`，复核已完成作业后再执行测试。改变超参数、实验范围或数据需追加 `--output "$EMG_WORK/新的目录名"`。可用 `--reuse-ssl` 指向完成过相同 SSL 的旧目录，减少重复工作。额外的训练内开发集仅接受验证模式，禁止直接评估官方测试集。
+
+## 3　配置与研究流程
+
+| 组别 | 自监督语料 | 下游 |
+|---|---|---|
+| A | 无，随机初始化 | emg2pose 监督训练 |
+| B | emg2pose 训练肌电 | emg2pose 微调 |
+| C | 打字、手势、手写和腕角的训练肌电 | emg2pose 微调 |
+| D | B 和 C 的训练肌电 | emg2pose 微调 |
+
+F0 做 `wide100` 频谱功率和 RMS 遮掩重建，F1 额外预测 20 / 100 ms 包络变化，权重 0.25。G0 监督绝对角，G1 在同一预测轨迹上再监督 20 / 100 ms 有符号角增量，权重 0.5。A 没有预训练。每个训练窗口左移一格、原位、右移一格的概率分别为 25%、50%、25%，整窗偏移一致，验证与推理不移位。F 和 G 均不增加推理参数。
+
+| `study.motion_study` | 默认三种子和两档标注下的用途 |
 |---|---|
-| `motion_study: factorial` | 推荐用于研究。若先做全标注单种子试验，改为 `seeds: [0]` 和 `label_fractions: [1.0]`，共 6 次 SSL、14 次监督和 14 次评估 |
-| `motion_study: joint` | 只运行联合方案与匹配的 A/B/C/D。默认三个种子和两档标注时共 9 次 SSL、24 次监督和 24 次评估，不能拆分两个因素的贡献 |
-| `horizons: [1, 5]` | 步长单位为 20 ms。仅保留 `[1]` 或 `[5]` 可单独检验一个尺度。两类辅助目标共享这组时距 |
-| `motion_weight: 0.25`、`delta_weight: 0.5` | 开启时的正权重。关闭对照由 factorial 自动生成。调权只用验证集并另存配置和输出 |
-| `seeds: [0, 1, 2]`、`label_fractions: [1.0, 0.1]` | 按种子配对，10% 预算按训练会话选取，完整验证和测试集保持相同 |
-| `ssl_epochs: 3`、`pose_steps: 20000` | 每个入选的 SSL 窗每轮遍历一次。监督训练从 emg2pose 训练池采样，按用户等权验证 MAE 选最佳检查点 |
+| `factorial` | 完整四条件，18 次 SSL、90 次监督 |
+| `joint` | 仅联合方案和匹配监督组，9 次 SSL、30 次监督 |
+| `delta` | 仅 F0 比较 G0 与 G1，9 次 SSL、54 次监督 |
+| `supervised` | 仅两种 A、G0，无 SSL，12 次监督 |
 
-v5 固定一个前端、`wide100`、全量外部池和完整遍历。请保留 `optimize: false`、`fixed_compute: false`、`tune_steps_lrs: []`。可单独将 `frontends` 改为 `[waveform]`，用新目录重复研究。若需 v4 的多前端矩阵，请用 [旧版对照模板](configs/v4_previous_server.yaml) 并另设输出目录。默认预训练窗 1 秒、步长 0.5 秒，监督与评估窗 5 秒。预算有限时优先减少标注档数，保留配对种子与完整消融。
+上述数量包含 `spectral_control: true`。如改用 `frontends: [spectral]` 做整套频谱实验，同时设 `spectral_control: false` 并使用新输出目录。主流程的外部池为 `[1.0]`，`fixed_compute: false`、`optimize: false`、`tune_steps_lrs: []`。只做小规模验证时可改为 `seeds: [0]` 和 `label_fractions: [1.0]`，完整四条件为 6 次 SSL、15 次监督。只研究低标注也支持 `label_fractions: [0.1]`。
 
-## 从哪里读结果
+**低标注调度**　全标注默认 20k 步，预热 1,000 步，编码器和解码头均为 3×10⁻⁴。小于 100% 的档位默认采用 4k 步、预热 200 步，每 125 个优化器更新验证一次，头部 3×10⁻⁴，编码器 1×10⁻⁴。同档所有组共享该设置。数值为待验证起点。`low_label_schedule: {}` 可恢复相同监督时间表。
 
-首先打开 `$EMG_WORK/results-emg2pose-v5-roll1/reports/index.md`。对每个模型按验证用户等权 MAE 选择最佳检查点，再对同一组、同一标签比例的候选方案计算跨种子平均验证 MAE。选取最低者，完全相同时优先辅助项较少者，再按 F、G 的顺序决胜。测试开始之前，将选择、检查点哈希及全部预设测试写入 `frozen_recipe.json`。索引链接各个种子的权重。组内最优模型用于选型，关于数据来源的推断应看固定相同 F、G 条件下的对照。
+**标签抽样**　`training.data.label_policy: sessions` 选完整会话。`per_user` 在每名合格用户内选整段录制，保留同步双腕。`label_seed: 0` 固定监督子集，`null` 恢复跟随训练种子。不同标注比例所涵盖的实际时长与用户数见数据检查输出。详见[实验清单](docs/V5_EXPERIMENTS.md)。
 
-| 报告 | 研究问题 |
+## 4　结果与复现文件
+
+| 文件 | 用途 |
 |---|---|
-| `motion-effects-labels-1.md` | 全标注下的 14 组模型。看绝对角和角增量 MAE，再看每个因素的配对收益、交互项、用户与种子区间 |
-| `motion-effects-labels-0.1.md` | 训练标签减少时，预训练是否更有价值 |
-| `wide100-angle-paired-labels-1.md`、`wide100-joint-paired-labels-1.md` | 固定原重建目标，比较绝对角监督和联合监督 |
-| `motion100-angle-paired-labels-1.md`、`motion100-joint-paired-labels-1.md` | 固定新预训练目标，分别检查两个监督条件下的各组误差、预算和泛化子组 |
+| `reports/index.md` | 正式测试完成后的报告入口 |
+| `reports/validation.md` | 验证结果，包含权重选择信息 |
+| `reports/performance.md` | 各预算的绝对角、分人群、偏差与动态误差，以及相对频谱纯监督 A 的逐种子差异 |
+| `reports/motion-effects-labels-*.md` | factorial 模式下的 F、G 独立贡献与交互 |
+| `reports/*-paired-labels-*.md` | 相同条件下 A/B/C/D 的配对收益和区间 |
+| `reports/frozen_recipe.json` | 测试前冻结的种子、配置、权重哈希和验证选择 |
+| 监督作业目录下的 `validation_curve.jsonl` | 每次正式验证的曲线、按泛化场景统计和误差诊断 |
+| 作业目录下的 `protocol.json`、`fit_summary.json` | 数据覆盖、标注指纹、训练预算、最优权重和资源开销 |
 
-先确认 D 的绝对角 MAE 是否下降，再看 `B-D` 和 `A-C`。正数表示减号右侧误差更低。若 B 退化，也会让 `B-D` 看起来变大。仅增量误差降低时，结论限于动作变化跟踪更准确。完整遍历时 D 的训练更新比 B 更多，应同时报告数据量和更新数。按用户和按种子重采样是两个不同视角，三种子的区间不宜过度解读。若要逐窗导出后计算官方正向运动学指标，请见 [landmark 指南](docs/POSE_LANDMARKS.md)。
-
-## 新环境或新数据
-
-使用 Python 3.10+ 和与服务器驱动匹配的 CUDA 版 PyTorch。在 v5 目录中安装依赖并复制路径模板。
-
-```bash
-python -m pip install -r requirements-train.txt
-cp -n configs/v5.yaml study.local.yaml
-```
-
-根据[数据指南](docs/DATA.md)替换 `output`、`data`，保留模板的 `study` 与 `training`。可从五种原始格式、已有 canonical H5 与官方划分参考文件、或已有 CSV 与索引启动。若还需生成索引，先使用 `--plan` 再正式运行，入口会自动准备数据。`--check-data` 需要清单与索引已经落盘。路径相对于所用 YAML 解析。只做格式转换时可单独安装 `requirements.txt`。
+非原服务器路径请复制 `configs/v5.yaml` 后编辑 `output` 和 `data`。支持五种原始数据、已转 H5 配官方划分文件，或已有 CSV 与冻结索引。详见[转换指南](docs/DATA.md)。路径相对配置文件解析。`--output`、`--dev-index`、`--reuse-ssl` 的路径相对启动目录解析。
 
 ## 复用五源编码器
 
-以下代码在 v5 目录运行，使用默认原服务器配置，从 F1 条件的 D 组 SSL 权重提取编码器，不含下游解码器。模型接收按冻结训练 RMS 缩放的单腕数据，内部完成相同的频谱计算。
+以下代码在 v5 目录运行，使用默认原服务器配置，从 F1 条件的 D 组 SSL 权重提取编码器，不含下游解码器。模型接收按冻结训练 RMS 缩放的单腕数据，内部按保存的前端配置处理波形。
 
 ```python
 from pathlib import Path
@@ -128,7 +157,7 @@ import h5py
 import torch
 from semg_fm.pose_transfer.model import TransferEncoder
 
-out = Path(os.environ["EMG_WORK"]) / "results-emg2pose-v5-roll1"
+out = Path(os.environ["EMG_WORK"]) / "results-emg2pose-v5-waveform-r2"
 recipe = json.loads((out / "reports/frozen_recipe.json").read_text(encoding="utf8"))
 study = recipe["study"]
 root = out / "jobs" / f"full-{study['ssl_epochs']}ep"
@@ -168,12 +197,4 @@ python -m pytest -q
 
 第一条在合成数据上验证训练、评估、断点契约、配对、因果性和混合精度。第二条使用本机双进程 CPU Gloo 比对分布式与单进程合批梯度。第三条还覆盖历史回归测试。CUDA BF16 测试和官方手模型测试需要相应设备及 `EMG2POSE_OFFICIAL_ROOT` 指向官方仓库。这些检查不提供真实完整测试集上的精度结论。
 
-### 左右一格增强版核验记录
-
-本地使用 Windows、Python 3.13.5、PyTorch 2.14.0、Lightning 2.6.5、Hydra 1.3.2。版本用于说明复核环境。服务器可继续使用符合依赖要求且与本机 CUDA 驱动匹配的环境。
-
-- 全部回归测试中 481 项通过，4 项因无 CUDA 设备跳过。双进程 CPU Gloo 对比四种场景，损失最大差为 `1.49e-8`，梯度最大差为 `7.45e-9`。
-- 以默认总概率 0.5 复核 32,768 个合成窗口。左移 8,253 个，原位 16,353 个，右移 8,162 个。覆盖单窗全时段一致、频谱和包络目标同步、验证与测试不移位、预训练完整轮次恢复和配对检查。
-- 合成五源 H5 按 3 个种子、2 档标签、完整条件组合跑通 18 个预训练、84 个监督、84 个测试和 10 份配对报告。使用小模型、300 ms 窗、1 轮 SSL 和 2 步监督，只检验流程。
-- 本地 15 条真实记录子集通过读取检查。B、C、D 分别有 316、7,263、7,579 个预训练窗。抽取五源训练样例和一个 5 秒姿态训练窗，验证默认模型维度下的损失及梯度有限，未做优化器更新。
-- 尚未执行 A100 多卡训练或完整真实测试集评估。最终精度、运行耗时和显存峰值需要在目标服务器上测量。
+原波形主线用合成五源 H5 验证了三种子、两档标注的完整计划，18 次预训练、90 次微调和 90 次测试均能完成，同一命令再次启动时复用全部 198 项作业。该检查使用小模型、300 ms 窗、预训练 1 轮、每次监督 2 步，用于检查流程。另用本地真实五源 15 条记录子集验证了默认模型下损失与梯度有限，未执行优化器更新。A100 显存、运行时间和精度均需在目标机器上验证。

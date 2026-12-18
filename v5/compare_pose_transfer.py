@@ -80,7 +80,11 @@ def validate_pretraining(row, strict):
     counts = pre.get("source_window_counts", {})
     expected = {"pose", "typing", "wrist_angle", "discrete_gesture", "handwriting"}
     tasks = {name.rsplit("/", 1)[-1] for name in counts}
-    required = {"B": {"pose"}, "C": expected - {"pose"}, "D": expected}[arm]
+    external = pre.get("external_tasks", sorted(expected - {"pose"}))
+    if (not isinstance(external, list) or not external or not set(external) <= expected - {"pose"}
+            or len(set(external)) != len(external)):
+        raise ValueError("invalid SSL external_tasks")
+    required = {"B": {"pose"}, "C": set(external), "D": set(external) | {"pose"}}[arm]
     if tasks != required or len(counts) != len(required):
         raise ValueError("full-pass SSL source coverage is incomplete")
     windows = sum(positive_count(n, "source windows") for n in counts.values())
@@ -121,6 +125,7 @@ def check_runs(rows, supervised_budget="matched"):
     budgets = defaultdict(set)
     source_exposure = {}
     external_budgets = set()
+    external_pools = set()
     external_sessions = {}
     frozen_settings = {}
     for row in rows:
@@ -135,7 +140,11 @@ def check_runs(rows, supervised_budget="matched"):
         pre = validate_pretraining(row, strict)
         if pre is not None:
             if arm in ('C', 'D'):
-                subset = c["pretrain_contract"].get("ssl_subset", {})
+                full_pre = c["pretrain_contract"]
+                if full_pre.get("ssl_sampling") == "full_pass":
+                    external_pools.add(tuple(sorted(src for src in full_pre["source_window_counts"]
+                                                    if src.rsplit("/", 1)[-1] != "pose")))
+                subset = full_pre.get("ssl_subset", {})
                 external_budgets.add((subset.get("external_fraction", 1.), subset.get("subset_seed", 0)))
                 for source, coverage in subset.get("sources", {}).items():
                     if source.rsplit("/", 1)[-1] != "pose":
@@ -150,6 +159,8 @@ def check_runs(rows, supervised_budget="matched"):
                         raise ValueError("different source exposure across full-pass experiments")
         train = signature(c, ("model", "hidden_dim", "output_dim", "window_ms", "stride_ms",
                               "eval_window_ms", "batches_per_epoch"))
+        train["label_policy"] = c.get("label_policy", "sessions")
+        train["label_seed"] = c.get("label_seed")
         train["pose_readout"] = c.get("pose_readout", "direct")
         train["roll_probability"] = normalize_roll_probability(c.get("roll_probability", 0.))
         train["pose_loss"] = c.get("pose_loss", {"delta_weight": 0., "delta_horizons": [1, 5]})
@@ -214,6 +225,8 @@ def check_runs(rows, supervised_budget="matched"):
                          "or precision, checkpoint selection or test coverage")
     if len(external_budgets) > 1:
         raise ValueError("external SSL session budgets differ; use --scale-curve for a dose comparison")
+    if len(external_pools) > 1:
+        raise ValueError("external_tasks differ across C/D")
     if len(ssl_signatures) > 1:
         raise ValueError("pretraining budgets, optimizer, roll_probability or objectives differ between B/C/D")
     if supervised_budget == "matched" and any(len(steps) > 1 for steps in budgets.values()):
@@ -303,13 +316,18 @@ def summarize(paths, supervised_budget="matched"):
     policies = {r["training_contract"]["pretrain_contract"].get("ssl_sampling", "fixed_steps")
                 for r in rows if r["training_contract"].get("pretrain_contract")}
     if policies == {"full_pass"}:
-        lines += ["", "全量协议按各组完整 SSL 轮数配对。B 与 D 每轮使用相同数量的 pose 窗，D 也遍历外部四源选入的训练窗。",
-                  "D 对 A 衡量五源预训练流程带来的下游收益。D 对 B 包含增加语料及相应训练计算的联合影响。"]
+        tasks = next((p["external_tasks"] for r in rows
+                      for p in [r["training_contract"].get("pretrain_contract") or {}]
+                      if p.get("external_tasks")), None)
+        pool = "、".join(tasks) if tasks else "打字、离散手势、手写和腕角"
+        lines += ["", f"全量协议按各组完整 SSL 轮数配对。外部任务包括{pool}。"
+                  "B 与 D 每轮使用相同数量的 pose 窗，D 也遍历所选外部训练窗。",
+                  "D 对 A 衡量混合预训练流程带来的下游收益。D 对 B 包含增加语料及相应训练计算的联合影响。"]
     subsets = {(p["external_fraction"], p["subset_seed"]) for row in rows
                if row["experiment"] in ("C", "D")
                for p in [row["training_contract"].get("pretrain_contract", {}).get("ssl_subset")] if p}
     for fraction, seed in sorted(subsets):
-        lines.append(f"外部四源按原始采集会话选入的目标比例为 {fraction:g}，会话排序种子为 {seed}。")
+        lines.append(f"外部数据按原始采集会话选入的目标比例为 {fraction:g}，会话排序种子为 {seed}。")
     if supervised_budget == "validation_selected":
         lines += ["", "各组在同一标签比例下的全部 seed 使用相同监督步数上限和学习率。"]
         for (fraction, arm), digest in sorted({(r["training_contract"]["label_fraction"], r["experiment"]):

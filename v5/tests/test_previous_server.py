@@ -42,6 +42,12 @@ def test_frozen_v3_check_reads_windows_without_writing_jobs(tmp_path, emg2pose_h
     assert report["pose"]["test"]["subjects"] == report["pose"]["test"]["sessions"] == 1
     assert not out.exists()
     assert before == [(p.stat().st_size, p.stat().st_mtime_ns) for p in files]
+    # Tiny preflights must point to the editable setting, without changing it.
+    cfg["training"]["optimizer"]["warmup_steps"] = 1000
+    filename.write_text(yaml.safe_dump(cfg))
+    with pytest.raises(ValueError, match=r"SSL updates.*training.optimizer.warmup_steps=1000"):
+        main(["--config", str(filename), "--check-data"])
+    assert not out.exists()
 
 
 def test_existing_server_configuration_requires_exported_work(monkeypatch, tmp_path):
@@ -53,4 +59,4 @@ def test_existing_server_configuration_requires_exported_work(monkeypatch, tmp_p
     cfg = load_config(template)
     assert Path(cfg["data"]["prepared"]) == tmp_path / "pose_transfer_release.v3.json"
     assert Path(cfg["data"]["manifest"]) == tmp_path / "splits.release.v3.csv"
-    assert cfg["data"]["gni_clock"] == "auto" and cfg["training"]["trainer"]["devices"] == 3
+    assert cfg["data"]["gni_clock"] == "auto" and cfg["training"]["trainer"]["devices"] == 4

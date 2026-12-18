@@ -101,6 +101,12 @@ def _check_ssl_recipe(pre, cfg):
     for field in ('name', 'sources'):
         if field in requested and field in recorded and requested[field] != recorded[field]:
             raise ValueError('SSL checkpoint experiment or source pool differs from requested study')
+    if requested.get('name') in ('C', 'D'):
+        from semg_fm.pose_transfer.protocol import TASKS
+        actual = set(pre.get('external_tasks') or TASKS[1:])
+        expected = set(data.get('external_tasks') or TASKS[1:])
+        if actual != expected:
+            raise ValueError('SSL checkpoint external_tasks differ from requested study')
     saved = pre.get('ssl_subset', {})
     if (saved.get('external_fraction', 1.) != data.get('external_fraction', 1.)
             or saved.get('subset_seed', 0) != data.get('subset_seed', 0)):
@@ -242,8 +248,14 @@ def execute(cfg, *, pipeline_worker=False):
     if action != 'pretrain':
         contract['validation_monitor'] = monitor
         contract['pose_loss'] = pose_loss
+        contract['label_policy'] = data.get('label_policy', 'sessions')
+        contract['label_seed'] = data.get('label_seed')
+        if 'label_budget' in dm.summary:
+            contract['label_budget'] = dm.summary['label_budget']
     if action == 'pretrain':
         contract['ssl_sampling'] = policy
+        if exp['name'] in ('C', 'D') and data.get('external_tasks') is not None:
+            contract['external_tasks'] = sorted(data['external_tasks'])
         if 'ssl_subset' in dm.summary:
             contract['ssl_subset'] = dm.summary['ssl_subset']
         contract['source_window_counts'] = dm.summary['source_window_counts']
@@ -275,6 +287,9 @@ def execute(cfg, *, pipeline_worker=False):
                 raise ValueError('validation checkpoint seed or label fraction differs from the requested study run')
             if normalize_pose_loss(trained.get('pose_loss')) != pose_loss:
                 raise ValueError('validation checkpoint pose loss differs from the requested study')
+            if (trained.get('label_policy', 'sessions') != contract['label_policy']
+                    or trained.get('label_seed') != contract['label_seed']):
+                raise ValueError('validation checkpoint supervised sampling differs from request')
             if trained['steps'] != exp['finetune_steps'] or trained['optimizer'] != c['optimizer']:
                 raise ValueError('validation checkpoint supervised optimizer or step limit differs from the requested study')
             if exp['requires_pretrain']:
@@ -376,6 +391,9 @@ def execute(cfg, *, pipeline_worker=False):
                     raise ValueError(f'resume checkpoint mismatch: {key}')
             previous = hp['run_contract']
             if action == 'finetune':
+                if (previous.get('label_policy', 'sessions') != contract['label_policy']
+                        or previous.get('label_seed') != contract['label_seed']):
+                    raise ValueError('resume label sampling policy mismatch')
                 if hp.get('pose_readout', 'direct') != contract['pose_readout']:
                     raise ValueError('resume pose readout mismatch')
                 if (normalize_pose_loss(previous.get('pose_loss')) != pose_loss
@@ -421,6 +439,16 @@ def execute(cfg, *, pipeline_worker=False):
                                  save_on_train_epoch_end=True if full_pass else None,
                                  filename='{epoch}-{step}', mode='min')
     options['callbacks'] = [_ValidationScores(), checkpoint] if action == 'finetune' else [checkpoint]
+    alternate = None
+    if action == 'finetune' and c.get('save_element_best'):
+        if monitor != 'val/subject_macro_mae_deg':
+            raise ValueError('save_element_best requires primary validation by subject macro MAE')
+        # Keep the diagnostic checkpoint separate. Only the primary selector
+        # writes last.ckpt or supplies a weight for the official test pass.
+        alternate = ModelCheckpoint(dirpath=str(output/'checkpoints'), monitor='val/mae_deg',
+                                    save_last=False, save_top_k=1, mode='min',
+                                    filename='element-{epoch}-{step}')
+        options['callbacks'].append(alternate)
     if pipeline_worker:
         # The coordinator starts a single worker parent. Even in an allocation
         # with SLURM_NTASKS, Lightning must launch ranks on the visible devices.
@@ -462,6 +490,13 @@ def execute(cfg, *, pipeline_worker=False):
             best_scores[monitor] = float(checkpoint.best_model_score)
             for name, value in best_scores.items():
                 fit_summary['best_' + name.replace('/', '_')] = value
+        if alternate is not None:
+            path = Path(alternate.best_model_path)
+            if not path.is_file():
+                raise ValueError('element-weighted validation did not produce a checkpoint')
+            scores = torch.load(path, map_location='cpu', weights_only=False)['validation_scores']
+            fit_summary['element_best'] = dict(checkpoint=path.name, sha256=_file_hash(path),
+                val_mae_deg=scores['val/mae_deg'], val_subject_macro_mae_deg=scores['val/subject_macro_mae_deg'])
         if full_pass:
             fit_summary.update(ssl_epochs=c['ssl_epochs'], verified_epochs=module.hparams.run_contract['verified_epochs'],
                                real_window_presentations=len(dm.datasets['train']) * c['ssl_epochs'])

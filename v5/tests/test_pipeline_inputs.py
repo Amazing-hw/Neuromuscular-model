@@ -94,7 +94,7 @@ def test_stale_or_ambiguous_inputs_are_rejected(raw_config, tmp_path):
     data = dict(root=root, manifest=manifest, prepared=prepared)
     with pytest.raises(ValueError, match='manifest or references'):
         prepare_inputs(dict(output=tmp_path, data=dict(data, references=raw_config['data']['references'])), plan=True)
-    with pytest.raises(ValueError, match='GNI clock'):
+    with pytest.raises(ValueError, match=r'GNI clock.*auto.*data.gni_clock.*raw'):
         prepare_inputs(dict(output=tmp_path, data=dict(data, gni_clock='raw')))
     artifact = json.loads(prepared.read_text())
     artifact['records'][0]['selected_split'] = 'bad'

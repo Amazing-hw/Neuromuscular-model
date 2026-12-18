@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .spacetime import CausalMultiScale, RingAttention
 from .spectral_input import SpectralInput, input_width
 
 
@@ -17,11 +18,36 @@ def patches(x, patch_samples):
     return x.reshape(x.shape[0], -1, patch_samples, 16).permute(0, 1, 3, 2)
 
 
+class _SpectralFusion(nn.Module):
+    """Add a gated spectral residual per patch, electrode and feature."""
+    def __init__(self, channel_dim):
+        super().__init__()
+        self.frontend = SpectralInput("spectral")
+        self.projection = nn.Linear(self.frontend.width, channel_dim)
+        self.gate = nn.Linear(2 * channel_dim, channel_dim)
+        nn.init.constant_(self.gate.bias, -2.)  # Start close to the waveform path.
+
+    def forward(self, waveform, emg):
+        features = self.frontend(emg).to(self.projection.weight.dtype)
+        spectrum = self.projection(features)
+        gate = self.gate(torch.cat((waveform, spectrum), dim=-1)).sigmoid()
+        return waveform + gate * spectrum
+
+
 class TransferEncoder(nn.Module):
     def __init__(self, patch_samples=40, channel_dim=16, d_model=256,
                  depth=4, heads=8, dropout=0.1, ring_mixing=False, ring_stride=1,
-                 input_frontend="waveform"):
+                 input_frontend="waveform", spectral_fusion=False, ring_attention=False,
+                 multiscale=False):
         super().__init__()
+        for name, enabled in (("spectral_fusion", spectral_fusion), ("ring_attention", ring_attention),
+                              ("multiscale", multiscale)):
+            if type(enabled) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        if spectral_fusion and (input_frontend != "waveform" or patch_samples != 40):
+            raise ValueError("spectral_fusion requires waveform input with 40-sample patches")
+        if ring_attention and ring_mixing:
+            raise ValueError("ring_attention and ring_mixing are mutually exclusive")
         if patch_samples < 2 or d_model % 2 or d_model % heads:
             raise ValueError('invalid patch size or attention dimensions')
         if type(ring_stride) is not int or ring_stride not in (1, 7):
@@ -44,21 +70,41 @@ class TransferEncoder(nn.Module):
         self.temporal = nn.TransformerEncoder(layer, depth, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(d_model)
 
+        self.spectral_fusion = self.ring_attention = self.multiscale = None
+        if spectral_fusion or ring_attention or multiscale:
+            # Build after the shared backbone. Independent CPU seeds keep each
+            # block identical across ablations without advancing the head RNG.
+            with torch.random.fork_rng(devices=[]):
+                seeds = torch.empty(3, dtype=torch.int64, device="cpu").random_().tolist()
+                if spectral_fusion:
+                    torch.random.default_generator.manual_seed(seeds[0])
+                    self.spectral_fusion = _SpectralFusion(channel_dim)
+                if ring_attention:
+                    torch.random.default_generator.manual_seed(seeds[1])
+                    self.ring_attention = RingAttention(channel_dim)
+                if multiscale:
+                    torch.random.default_generator.manual_seed(seeds[2])
+                    self.multiscale = CausalMultiScale(d_model)
+
     def forward(self, emg, mask=None):
         cells = patches(emg, self.patch_samples)
         if mask is not None and (mask.shape != cells.shape[:-1] or mask.dtype != torch.bool):
             raise ValueError('mask must be bool [B,N,16]')
+        if mask is not None and (self.frontend is not None or self.spectral_fusion is not None):
+            # Redact before overlapping FFTs and neighbouring cross-spectra.
+            emg = emg.masked_fill(mask.repeat_interleave(self.patch_samples, 1), 0.)
+            cells = patches(emg, self.patch_samples)
         if self.frontend is None:
             x = torch.sign(cells) * torch.log1p(cells.abs())
         else:
-            # A hidden sample can appear in many later spectra and even in
-            # another electrode's cross-spectrum. Redact before either operation.
-            if mask is not None:
-                emg = emg.masked_fill(mask.repeat_interleave(self.patch_samples, 1), 0.)
             x = self.frontend(emg).to(self.patch.weight.dtype)
         h = self.patch(x)
+        if self.spectral_fusion is not None:
+            h = self.spectral_fusion(h, emg)
         if mask is not None:
             h = torch.where(mask[..., None], self.mask_token, h)
+        if self.ring_attention is not None:
+            h = self.ring_attention(h)
         h = h + self.channel_id
         if self.ring is not None:
             b, n, c, d = h.shape
@@ -67,6 +113,8 @@ class TransferEncoder(nn.Module):
             mixed = self.ring(F.pad(local, (spacing, spacing), mode='circular'))
             h = h + F.gelu(mixed).transpose(1, 2).reshape(b, n, c, d)
         h = self.readout(h.flatten(-2))
+        if self.multiscale is not None:
+            h = self.multiscale(h)
         # Explicit time position breaks the old patch-permutation symmetry.
         n, d = h.shape[1:]
         position = torch.arange(n, device=h.device, dtype=torch.float32)[:, None]

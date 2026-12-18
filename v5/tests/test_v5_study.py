@@ -17,6 +17,7 @@ def test_v5_server_schedule(tmp_path, monkeypatch, capsys, mode, counts):
     cfg = yaml.safe_load(SERVER.read_text(encoding='utf8'))
     assert cfg['study']['motion_study'] == 'factorial'
     cfg['study']['motion_study'] = mode
+    cfg['study']['spectral_control'] = False  # isolated matrix, without the extra scratch control
     path = tmp_path / 'v5.yaml'
     path.write_text(yaml.safe_dump(cfg))
     main(['--config', str(path), '--plan'])
@@ -25,10 +26,10 @@ def test_v5_server_schedule(tmp_path, monkeypatch, capsys, mode, counts):
     for stage, count in zip(('pretrain', 'finetune', 'evaluate'), counts):
         jobs = [line for line in lines if f'[plan] {stage} ' in line]
         assert len(set(jobs)) == len(jobs) == count
-        assert all('results-emg2pose-v5-roll1' in j and 'spectral' in j for j in jobs)
+        assert all('results-emg2pose-v5-waveform-r2' in j and 'waveform' in j for j in jobs)
     assert any('motion100' in j for j in lines)
     assert any('motion-effects-labels-1' in j for j in lines) == (mode == 'factorial')
-    assert not (tmp_path / 'results-emg2pose-v5-roll1').exists()
+    assert not (tmp_path / 'results-emg2pose-v5-waveform-r2').exists()
 
 
 @pytest.mark.parametrize('overrides', [
@@ -55,6 +56,7 @@ def test_v5_real_pipeline_on_five_source_fixture(tmp_path, emg2pose_h5, qwerty_h
     out = tmp_path / 'v5'
     cfg.update(output=str(out), data=data)
     cfg['study'].update(seeds=[3], label_fractions=[1.], ssl_epochs=1, pose_steps=2,
+                        frontends=['spectral'], spectral_control=False,
                         ssl_roll_probability=.25, pose_roll_probability=.75)
     cfg['training'] = {
         'trainer': {'accelerator': 'cpu', 'devices': 1, 'precision': '32-true', 'logger': False,

@@ -12,6 +12,8 @@ from torch import nn
 from .model import (TransferEncoder, PoseDecoder, make_mask, signal_targets, long_signal_targets,
                     spectral_target_layout, patches, masked_signal_loss)
 from .protocol import angular_sums, angular_metrics
+from .diagnostics import (DIAGNOSTIC_NAMES, diagnostic_metrics, generalization_metrics,
+                          normalize_encoder_lr_scale, pose_diagnostic_sums)
 from .pose_loss import normalize_pose_loss, pose_delta_sums
 from .motion_ssl import MotionForecast, normalize_horizons
 from .rotation import normalize_roll_probability, roll_windows
@@ -58,10 +60,11 @@ class TransferModule(LightningModule):
                  experiment='A', export_predictions=False, run_dir='.', run_contract=None, mask_policy='legacy',
                  recurrent_precision='legacy_autocast', forecast_weight=0., forecast_horizon=5, pose_readout='direct',
                  spectral_target='patch', pose_loss=None, motion_weight=0., motion_horizons=(1, 5),
-                 roll_probability=0.):
+                 roll_probability=0., encoder_lr_scale=1.):
         super().__init__()
         pose_loss = normalize_pose_loss(pose_loss)
         roll_probability = normalize_roll_probability(roll_probability)
+        encoder_lr_scale = normalize_encoder_lr_scale(encoder_lr_scale)
         if type(motion_weight) not in (int, float) or not math.isfinite(motion_weight) or motion_weight < 0:
             raise ValueError('motion_weight must be finite and nonnegative')
         if motion_weight and forecast_weight:
@@ -89,11 +92,20 @@ class TransferModule(LightningModule):
                                        pose_readout=pose_readout)
             # Mask tokens are unused in supervised forward, so exclude from DDP.
             self.encoder.mask_token.requires_grad_(False)
+            if encoder_lr_scale == 0:
+                self.encoder.requires_grad_(False).eval()
         # Per-rank accumulators must not participate in DDP buffer broadcasts.
         self.full_pass = mode == 'ssl' and (run_contract or {}).get('ssl_sampling') == 'full_pass'
         self.epoch_real_windows = None
         self.metric_sums = None
         self.groups = {}
+
+    def train(self, mode=True):
+        super().train(mode)
+        # Lightning returns the whole module to training mode after validation.
+        if self.hparams.mode == 'pose' and self.hparams.encoder_lr_scale == 0:
+            self.encoder.eval()
+        return self
 
     def load_encoder(self, path):
         checkpoint = torch.load(path, map_location='cpu', weights_only=False)
@@ -236,6 +248,7 @@ class TransferModule(LightningModule):
 
     def _reset_metrics(self):
         self.metric_sums = torch.zeros(3, dtype=torch.float64, device=self.device)
+        self.diagnostic_sums = self.metric_sums.new_zeros((len(DIAGNOSTIC_NAMES), 3))
         self.groups = {}
 
     def on_validation_epoch_start(self):
@@ -251,6 +264,8 @@ class TransferModule(LightningModule):
         valid = batch['target_mask'] & available[None] & (batch['weight'][:, None] > 0)
         sums = angular_sums(prediction, batch['target'], valid)
         self.metric_sums += sums.sum(0)
+        self.diagnostic_sums += pose_diagnostic_sums(prediction, batch['target'], valid,
+                                                     self.encoder.patch_samples)
         if export:
             # Compute the same diagnostics for all controls. They never select a checkpoint.
             self.delta_sums += pose_delta_sums(prediction, batch['target'], valid, self.encoder.patch_samples,
@@ -262,11 +277,12 @@ class TransferModule(LightningModule):
         for meta, stats in zip(batch['metadata'], sums.detach().cpu()):
             if stats[2] <= 0:
                 continue
-            keys = ['subject_id:' + str(meta['subject_id'])]
+            generalization = meta.get('generalization', 'unknown')
+            keys = [f"subject_id:{meta['subject_id']}", f'generalization:{generalization}',
+                    f"generalization_subject:{generalization}:{meta['subject_id']}"]
             if export:
-                keys.extend(field + ':' + str(meta[field]) for field in ('generalization', 'stage'))
+                keys.append("stage:" + str(meta.get('stage', 'unknown')))
                 keys.append("side:" + str(meta.get('side', 'unknown')))
-                keys.append(f"generalization_subject:{meta['generalization']}:{meta['subject_id']}")
             for key in keys:
                 self.groups[key] = self.groups.get(key, torch.zeros(3, dtype=torch.float64)) + stats
         if export and self.hparams.export_predictions:
@@ -289,8 +305,10 @@ class TransferModule(LightningModule):
 
     def _finish_metrics(self, stage):
         total = self.metric_sums.clone()
+        diagnostics = self.diagnostic_sums.clone()
         if distributed():
             dist.all_reduce(total)
+            dist.all_reduce(diagnostics)
         # Lightning probes only a prefix before fit; it can contain only failed IK frames.
         if stage == 'val' and self.trainer.sanity_checking and total[2] == 0:
             return
@@ -313,14 +331,28 @@ class TransferModule(LightningModule):
             grouped_metrics = {key: angular_metrics(v) for key, v in sorted(merged.items())}
             subjects = [m['mae_deg'] for key, m in grouped_metrics.items() if key.startswith('subject_id:')]
             result['subject_macro_mae_deg'] = float(np.mean(subjects))
+            result['by_generalization'] = generalization_metrics(grouped_metrics)
+            result['diagnostics'] = diagnostic_metrics(diagnostics, self.encoder.patch_samples)
         if stage == 'val':
             self.log('val/subject_macro_mae_deg', result['subject_macro_mae_deg'], sync_dist=False)
+            for group, metrics in result['by_generalization'].items():
+                for key in ('mae_deg', 'subject_macro_mae_deg'):
+                    self.log(f'val/generalization/{group}/{key}', metrics[key], sync_dist=False)
             sides = self.validation_sides.clone()
             if distributed():
                 dist.all_reduce(sides)
             for side, stats in zip(('left', 'right'), sides):
                 if stats[2] > 0:
-                    self.log(f'val/{side}_mae_deg', angular_metrics(stats)['mae_deg'], sync_dist=False)
+                    key = f'{side}_mae_deg'
+                    result[key] = angular_metrics(stats)['mae_deg']
+                    self.log(f'val/{key}', result[key], sync_dist=False)
+            if (not self.trainer.sanity_checking and self.hparams.run_dir
+                    and Path(self.hparams.run_dir) != Path('.') and self.trainer.is_global_zero):
+                path = Path(self.hparams.run_dir) / 'validation_curve.jsonl'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                row = dict(epoch=self.current_epoch, global_step=self.global_step, **result)
+                with path.open('a', encoding='utf8') as stream:
+                    stream.write(json.dumps(row) + '\n')
         if stage == 'test':
             if distributed():
                 dist.all_reduce(self.delta_sums)
@@ -356,7 +388,16 @@ class TransferModule(LightningModule):
 
     def configure_optimizers(self):
         hp = self.hparams
-        optimizer = torch.optim.AdamW((p for p in self.parameters() if p.requires_grad), lr=hp.learning_rate, weight_decay=hp.weight_decay)
+        if hp.mode == 'pose' and 0 < hp.encoder_lr_scale < 1:
+            params = [
+                dict(params=[p for p in self.encoder.parameters() if p.requires_grad],
+                     lr=hp.learning_rate * hp.encoder_lr_scale),
+                dict(params=[p for p in self.decoder.parameters() if p.requires_grad]),
+            ]
+        else:
+            # Preserve group count and parameter order for legacy AdamW states.
+            params = [p for p in self.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(params, lr=hp.learning_rate, weight_decay=hp.weight_decay)
         def schedule(step):
             if step < hp.warmup_steps:
                 return (step+1)/max(1, hp.warmup_steps)

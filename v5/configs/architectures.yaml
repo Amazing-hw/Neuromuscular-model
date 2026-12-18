@@ -1,0 +1,40 @@
+# Independent v5 architecture study. The same H5, manifest and index are shared.
+output: ${EMG_WORK}/results-emg2pose-v5-architectures
+data:
+  root: /media/SSD6/personal/emgfmdata
+  manifest: ${EMG_WORK}/splits.release.v3.csv
+  prepared: ${EMG_WORK}/pose_transfer_release.v3.json
+  gni_clock: auto
+study:
+  # Include base. Add fusion-ring, fusion-multi and ring-multi for all 8 cells.
+  architectures: [base, fusion, ring, multi, all]
+  # One seed for screening. Use [0, 1, 2] in a separate output for confirmation.
+  seeds: [0]
+  label_fractions: [1.0]
+  motion_study: joint
+  frontends: [waveform]
+  spectral_control: false
+  input_target: wide100
+  horizons: [1, 5]
+  motion_weight: 0.25
+  delta_weight: 0.5
+  ssl_roll_probability: 0.5
+  pose_roll_probability: 0.5
+  external_fractions: [1.0]
+  ssl_epochs: 3
+  pose_steps: 20000
+  low_label_schedule:
+    steps: 4000
+    warmup_steps: 200
+    validation_interval: 125
+    encoder_lr_scale: 0.3333333333333333
+  optimize: false
+  tune_steps_lrs: []
+  fixed_compute: false
+training:
+  trainer:
+    devices: 4
+  data:
+    label_policy: sessions
+    label_seed: 0
+    external_tasks: null

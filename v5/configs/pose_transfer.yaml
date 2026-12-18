@@ -22,6 +22,7 @@ pose_loss:
   delta_weight: 0.0
   delta_horizons: [1, 5]
 validation_monitor: val/mae_deg
+save_element_best: false
 export_predictions: false
 
 data:
@@ -33,6 +34,9 @@ data:
   ssl_sampling: fixed_steps
   external_fraction: 1.0
   subset_seed: 0
+  label_seed: null
+  label_policy: sessions
+  external_tasks: null
   exclude_train_counterparts: true
   window_ms: 1000
   stride_ms: 500
@@ -64,6 +68,7 @@ objective:
   block_tokens: 3
 optimizer:
   learning_rate: 0.0003
+  encoder_lr_scale: 1.0
   weight_decay: 0.01
   warmup_steps: 1000
 

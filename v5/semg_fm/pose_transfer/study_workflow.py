@@ -61,6 +61,7 @@ def _best(fit):
             or summary.get('global_step') != summary.get('planned_steps') or not summary.get('global_step')):
         raise ValueError(f'cannot freeze incomplete validation fit: {fit}')
     return dict(checkpoint=summary['best_val_checkpoint'], sha256=digest,
+                element_best=summary.get('element_best'),
                 val_mae_deg=summary['best_val_mae_deg'],
                 val_subject_macro_mae_deg=summary['best_val_subject_macro_mae_deg'])
 
@@ -80,24 +81,55 @@ def _validation_choices(fit_paths, seeds, output):
             raise ValueError('validation choices require every planned seed')
         f, g = int(recipe.objective == 'motion100'), int(recipe.delta)
         mean = math.fsum(row['val_macro_deg'] for row in fits.values()) / len(seeds)
-        choice = dict(arm=recipe.arm, labels=recipe.labels, condition=f'F{f}G{g}',
+        choice = dict(arm=recipe.arm, labels=recipe.labels, frontend=recipe.input_frontend, condition=f'F{f}G{g}',
                       mean_val_macro_deg=mean, checkpoints=[fits[s] for s in seeds])
         # Exact ties prefer fewer auxiliary losses, then the predeclared F/G order.
-        groups.setdefault((recipe.labels, recipe.arm), []).append(((mean, f+g, f, g), choice))
+        groups.setdefault((recipe.labels, recipe.arm, recipe.input_frontend), []).append(((mean, f+g, f, g), choice))
     return [min(group, key=lambda p: p[0])[1] for group in groups.values()]
 
 
-def run_study(cfg, runner):
+def _validation_report(frozen, directory):
+    """Export validation evidence without consulting test results."""
+    lines = ['# 监督验证结果', '', '每行对应一个种子的验证最佳权重。数值为度，按用户等权 MAE 选权重。', '',
+             '|标注|输入|组|自监督|增量监督|种子|元素 MAE|用户 MAE|最佳权重|',
+             '|---|---|---|---|---|---|---|---|---|']
+    for r in frozen['validation_fits']:
+        lines.append(f"|{r['labels']:g}|{r.get('input_frontend') or 'waveform'}|{r['arm']}|"
+                     f"{r['objective'] if r['arm'] != 'A' else '无'}|{int(r.get('delta', False))}|{r['seed']}|"
+                     f"{r['val_mae_deg']:.4f}|{r['val_subject_macro_mae_deg']:.4f}|{r['checkpoint']}|")
+    alternatives = [r for r in frozen['validation_fits'] if r.get('element_best')]
+    if alternatives:
+        lines += ['', '## 以元素加权 MAE 选权重的复核结果', '',
+                  '仅用于验证集诊断。正式测试仍使用上表用户等权选出的权重。', '',
+                  '|输入|组|标注|种子|元素 MAE|用户 MAE|复核权重|', '|---|---|---|---|---|---|---|']
+        for r in alternatives:
+            alt = r['element_best']
+            lines.append(f"|{r.get('input_frontend') or 'waveform'}|{r['arm']}|{r['labels']:g}|{r['seed']}|"
+                         f"{alt['val_mae_deg']:.4f}|{alt['val_subject_macro_mae_deg']:.4f}|{alt['checkpoint']}|")
+    path = directory/'validation.md'
+    path.write_text('\n'.join(lines)+'\n', encoding='utf8')
+    return path
+
+
+def run_study(cfg, runner, *, validation_only=False):
     """Schedule unique fits, freeze validation choices and evaluate planned pairs."""
     study = cfg['study']
     ssl_roll = float(study.get('ssl_roll_probability', 0.))
     pose_roll = float(study.get('pose_roll_probability', 0.))
     print(f'[augmentation] ssl_roll_probability={ssl_roll} pose_roll_probability={pose_roll} '
           '(train only, +/-1 channel)')
+    if hasattr(runner, 'schedules'):
+        print(f'[batch] global_batch={runner.global_batch}')
+        for fraction, schedule in runner.schedules.items():
+            opt = schedule['optimizer']
+            print(f"[pose] labels={fraction:g} steps={schedule['steps']} lr={opt['learning_rate']:g} "
+                  f"encoder_lr_scale={opt['encoder_lr_scale']:g} warmup={opt['warmup_steps']} "
+                  f"microbatches_per_epoch={schedule['batches']}")
     seeds = sorted(study['seeds'])
     labels = sorted(study['label_fractions'], reverse=True)
     external = sorted(study['external_fractions'])
-    if (1. not in labels or 1. not in external or not seeds or len(set(seeds)) != len(seeds)
+    if (not labels or (1. not in labels and study.get('motion_study', 'none') == 'none')
+            or 1. not in external or not seeds or len(set(seeds)) != len(seeds)
             or any(type(s) is not int or s < 0 for s in seeds)):
         raise ValueError('include full label and external pools and unique nonnegative training seeds')
     for fractions in (labels, external):
@@ -123,7 +155,7 @@ def run_study(cfg, runner):
     def train(recipe, seed):
         key = recipe, seed
         if key not in fit_paths:
-            if recipe.arm != 'A':
+            if recipe.arm != 'A' and not (getattr(runner, 'reuse_root', None) and not runner.plan):
                 ssl(recipe.arm, seed, recipe.external, recipe.objective, recipe.fixed, recipe.input_frontend)
             fit_paths[key] = runner.fit('finetune', seed=seed, **recipe.arguments())
         return fit_paths[key]
@@ -143,13 +175,23 @@ def run_study(cfg, runner):
     target = study.get('input_target', 'patch')
     objective = 'reconstruction' if target == 'patch' else target
     motion = study.get('motion_study', 'none')
+    if motion != 'none' and getattr(runner, 'reuse_root', None) and not runner.plan:
+        runner.verify_imports()
     for fraction in labels:
         matrix = []
         if motion != 'none':
+            if study.get('spectral_control'):
+                paired(f'spectral-control-{fraction:g}', 'control',
+                       [PoseRun('A', fraction, input_frontend='spectral')])
+            if motion == 'supervised':
+                paired(f'scratch-{fraction:g}', 'control',
+                       [PoseRun('A', fraction, input_frontend=frontends[0])])
+                continue
             # A has no SSL. Reuse A per supervised loss, and share each SSL
             # checkpoint across both downstream losses and all label budgets.
             cells = [('wide100', False), ('wide100', True), ('motion100', False), ('motion100', True)]
-            for recipe, delta in cells if motion == 'factorial' else cells[-1:]:
+            active = {'factorial': cells, 'joint': cells[-1:], 'delta': cells[:2]}[motion]
+            for recipe, delta in active:
                 recipes = [PoseRun(arm, fraction, input_frontend=frontends[0], delta=delta,
                                    objective='reconstruction' if arm == 'A' else recipe) for arm in 'ABCD']
                 name = recipe + ('-joint' if delta else '-angle')
@@ -177,7 +219,8 @@ def run_study(cfg, runner):
     primary = PoseRun('C')
     method = dict(objective=objective, spectral_target=target, readout='direct')
     if motion != 'none':
-        method.update(motion_study=motion, objective='motion100', delta_weight=study['delta_weight'],
+        method.update(motion_study=motion, objective={'supervised': 'none', 'delta': 'wide100'}.get(motion, 'motion100'),
+                      delta_weight=study['delta_weight'],
                       motion_weight=study['motion_weight'], horizons=sorted(study['horizons']))
     if study['optimize']:
         # Only C can select the transfer objective: no pose EMG enters its SSL pool.
@@ -226,19 +269,39 @@ def run_study(cfg, runner):
                                        for (recipe, seed), fit in fit_paths.items()],
                       tests=[dict(**recipe.arguments(), seed=seed, selection_sha=selection)
                              for recipe, seed, selection in all_eval],
-                      reports={name: kind for name, (kind, _) in requests.items()})
+                      reports={name: kind for name, (kind, _) in requests.items() if kind != 'control'})
         if motion != 'none':
+            frozen['reports']['performance'] = 'performance'
             frozen['validation_choices'] = _validation_choices(fit_paths, seeds, runner.output)
+        report_dir.mkdir(parents=True, exist_ok=True)
+        if hasattr(runner, 'schedules'):
+            frozen['supervision'] = {str(k): v for k, v in runner.schedules.items()}
+            frozen['global_batch'] = runner.global_batch
+            frozen['label_sampling'] = {k: cfg['training']['data'].get(k)
+                                        for k in ('label_policy', 'label_seed', 'external_tasks')}
+            frozen['dev_index'] = cfg.get('dev_index')
+        if hasattr(runner, 'architecture'):
+            from .architectures import pairing_digest
+            frozen['architecture'] = runner.architecture
+            frozen['architecture_pairing_sha256'] = pairing_digest(runner, fit_paths)
         _freeze(freeze_path, frozen)
+        _validation_report(frozen, report_dir)
     else:
         print('Freeze all validation decisions and checkpoint identities before the first test.')
+
+    if validation_only:
+        print(f'[validation-only] no test jobs. {report_dir / "validation.md"}')
+        return report_dir / 'validation.md'
 
     evaluated = {}
     for recipe, seed, selection in all_eval:
         test_dir = runner.fit('evaluate', seed=seed, **recipe.arguments(), selection_sha=selection)
         evaluated[recipe, seed, selection] = test_dir/'evaluation.json'
     for name, (kind, jobs) in requests.items():
-        report(name, kind, [evaluated[job] for job in jobs])
+        if kind != 'control':
+            report(name, kind, [evaluated[job] for job in jobs])
+    if motion != 'none':
+        report('performance', 'performance', list(evaluated.values()))
 
     index = report_dir/'index.md'
     if not runner.plan:
@@ -247,7 +310,13 @@ def run_study(cfg, runner):
         if motion != 'none':
             question = ('先读 motion-effects，分别检查角增量监督、肌电预测和二者的交互，再看 B-D 和 A-C。'
                         if motion == 'factorial' else '当前只运行联合方案，B-D 与 A-C 衡量外部数据贡献。')
+        if motion in ('delta', 'supervised'):
+            question = ('固定原始重建预训练，比较单独增加增量损失的变化。' if motion == 'delta'
+                        else '本次只复核纯监督基线，不执行预训练。')
+        tasks = cfg.get('training', {}).get('data', {}).get('external_tasks')
         lines = ['# emg2pose 预训练研究结果', '', question,
+                 '[验证明细](validation.md)', '',
+                 ('外部任务消融，仅使用 ' + '、'.join(tasks) + '。' if tasks else ''),
                  f'左右一格的总移位概率为预训练 {ssl_roll:g}、监督训练 {pose_roll:g}。验证和测试均使用原始通道顺序。',
                  '各标签预算的结果对应同一批 emg2pose 测试窗。',
                  '正的配对收益表示与对照相比角度误差降低。', '',
@@ -256,10 +325,10 @@ def run_study(cfg, runner):
             lines += ['## 各组按验证集用户等权 MAE 选出的方案', '',
                       'F1 启用包络变化预测，G1 启用角增量监督。按种子平均选择，A 始终没有预训练。'
                       '不同组若选出不同方案，不能直接把组间差归因于数据来源。', '',
-                      '|标签比例|组|方案|验证 MAE（度）|各种子的最佳权重|', '|---:|---|---|---:|---|']
+                      '|标签比例|输入|组|方案|验证 MAE（度）|各种子的最佳权重|', '|---:|---|---|---|---:|---|']
             for row in frozen['validation_choices']:
                 files = ' · '.join(f"[种子 {p['seed']}](../{p['path']})" for p in row['checkpoints'])
-                lines.append(f"|{row['labels']:g}|{row['arm']}|{row['condition']}|{row['mean_val_macro_deg']:.4f}|{files}|")
+                lines.append(f"|{row['labels']:g}|{row['frontend']}|{row['arm']}|{row['condition']}|{row['mean_val_macro_deg']:.4f}|{files}|")
             lines += ['', '## 固定条件下的测试对照', '']
         lines += [f'- [{name}]({path.relative_to(report_dir).as_posix()})' for name, path in reports.items()]
         index.write_text('\n'.join(lines) + '\n', encoding='utf8')

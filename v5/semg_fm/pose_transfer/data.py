@@ -15,7 +15,8 @@ from semg_fm.data.manifest import canonical_signal_datasets, h5_text, load_manif
 from semg_fm.reproducibility import manifest_digest
 from .official_splits import _atomic_write, record_key
 from .release_ranges import pose_quality, pose_valid_mask, restrict_segments, signal_power
-from .protocol import TASKS, audit_frame, exclude_pose_counterparts, select_sessions, source_key
+from .protocol import (TASKS, audit_frame, exclude_pose_counterparts, recording_key,
+                       select_sessions, select_user_recordings, source_key)
 
 
 def continuous_segments(time, max_gap_s):
@@ -280,9 +281,14 @@ class TransferWindows(Dataset):
                 item.update(target=torch.from_numpy(np.nan_to_num(y)), target_mask=torch.from_numpy(valid))
         return item
 
+    def segment_coverage(self):
+        """Yield record, window count and unique covered samples per segment."""
+        for i, (row, _, stride) in enumerate(self.entries):
+            count = int(self.offsets[i+1] - self.offsets[i])
+            yield self.records[row], count, self.window + (count - 1) * min(stride, self.window)
+
     def coverage(self):
-        covered = sum((int(self.offsets[i+1]-self.offsets[i])-1)*min(stride, self.window)+self.window
-                      for i, (_, _, stride) in enumerate(self.entries))
+        covered = sum(samples for _, _, samples in self.segment_coverage())
         return dict(records=len(self.records), windows=len(self), window_samples=self.window,
                     represented_records=len({r for r, _, _ in self.entries}),
                     subjects=len({r['subject_id'] for r in self.records}),
@@ -398,12 +404,11 @@ def _ssl_session_subset(dataset, fraction, seed):
     # Compute window count and covered samples from the actual index. Adjacent
     # 1s windows can overlap; sum the union of their sample spans per segment.
     groups = {source_key(record): {} for record in dataset.records}
-    for i, (row, _, stride) in enumerate(dataset.entries):
-        key = group(dataset.records[row])
+    for record, windows, samples in dataset.segment_coverage():
+        key = group(record)
         counts = groups[key[0]].setdefault(key, [0, 0])
-        windows = int(dataset.offsets[i + 1] - dataset.offsets[i])
         counts[0] += windows
-        counts[1] += dataset.window + (windows - 1) * min(stride, dataset.window)
+        counts[1] += samples
 
     keep, sources = set(), {}
     # Treat a CLI fraction such as 0.07 as a decimal percentage: 7 of 100 sessions.
@@ -434,6 +439,42 @@ def _ssl_session_subset(dataset, fraction, seed):
     return selected, report
 
 
+def _supervised_subset(dataset, fraction, policy, seed):
+    """Budget on the complete pose train index without reading any label arrays."""
+    if policy not in ('sessions', 'per_user'):
+        raise ValueError('label_policy must be sessions or per_user')
+    if type(seed) is not int or seed < 0:
+        raise ValueError('label_seed must be a non-negative integer or null')
+    windows, covered = {}, {}
+    for record, count, samples in dataset.segment_coverage():
+        path = record['path']
+        windows[path] = windows.get(path, 0) + count
+        covered[path] = covered.get(path, 0) + samples
+
+    if policy == 'sessions':
+        # Preserve the historical ranking of all acquisition sessions.
+        selected = select_sessions(dataset.records, fraction, seed, session_field='budget_session')
+    else:
+        selected = select_user_recordings(dataset.records, covered, fraction, seed)
+
+    # Report represented records only. Hash the entire chosen list (including
+    # short counterparts) using the same convention as the training contract.
+    ids = sorted((str(r['path']), str(r.get('source_sha256', ''))) for r in selected)
+    report = dict(label_policy=policy, label_seed=seed, label_fraction=fraction,
+                  selected_records_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
+    for prefix, rows in (('eligible', dataset.records), ('selected', selected)):
+        active = [r for r in rows if r['path'] in covered]
+        recordings = {recording_key(r) for r in active}
+        report[prefix + '_subjects'] = len({k[:2] for k in recordings})
+        report[prefix + '_sessions'] = len({(*recording_key(r)[:2], r['budget_session']) for r in active})
+        report[prefix + '_recordings'] = len(recordings)
+        report[prefix + '_records'] = len(active)
+        report[prefix + '_windows'] = sum(windows[r['path']] for r in active)
+        report[prefix + '_covered_samples'] = sum(covered[r['path']] for r in active)
+    report['actual_fraction'] = report['selected_covered_samples'] / report['eligible_covered_samples']
+    return selected, report
+
+
 class TransferDataModule(LightningDataModule):
     def __init__(self, config, action, sources, seed, label_fraction=1.):
         super().__init__()
@@ -457,30 +498,39 @@ class TransferDataModule(LightningDataModule):
         self.artifact = artifact
         ssl = self.action == 'pretrain'
         tasks = TASKS if self.sources == 'all' else (('pose',) if self.sources == 'pose' else TASKS[1:])
+        external = c.get('external_tasks')
+        if ssl and external is not None:
+            if (not isinstance(external, list) or not external
+                    or any(t not in TASKS[1:] for t in external) or len(set(external)) != len(external)):
+                raise ValueError('external_tasks must be a nonempty list of unique external task names')
+            tasks = tuple(t for t in tasks if t == 'pose' or t in external)
         records = artifact['records']
         if self.sources not in ('all', 'pose', 'external'):
             raise ValueError('sources must be all, pose or external')
         if ssl and set(tasks) - {r['task_id'] for r in records if r['selected_split'] == 'train'}:
             raise ValueError('requested pretraining pool has missing tasks')
         splits = ('train',) if ssl else (('test',) if self.action == 'evaluate' else ('train', 'val'))
-        subset = None
+        subset = label_budget = None
         for split in splits:
             selected = [r for r in records if r['selected_split'] == split and r['task_id'] in (tasks if ssl else ('pose',))]
-            if not ssl and split == 'train':
-                # Use original acquisition session, not converter record filename.
-                adapted = [dict(r, session_id=r['budget_session'], canonical_session_id=r['session_id']) for r in selected]
-                selected = [dict(r, session_id=r['canonical_session_id']) for r in select_sessions(adapted, self.label_fraction, self.seed)]
             duration = c['window_ms'] if split == 'train' else c['eval_window_ms']
             stride = c['stride_ms'] if split == 'train' else duration
             dataset = TransferWindows(c['root'], selected, artifact['scales'], duration, stride, not ssl)
             if ssl:
                 selected, subset = _ssl_session_subset(dataset, c.get('external_fraction', 1.), c.get('subset_seed', 0))
-                if len(selected) < len(dataset.records):
-                    dataset = TransferWindows(c['root'], selected, artifact['scales'], duration, stride, False)
+            elif split == 'train':
+                label_seed = c.get('label_seed')
+                selected, label_budget = _supervised_subset(
+                    dataset, self.label_fraction, c.get('label_policy', 'sessions'),
+                    self.seed if label_seed is None else label_seed)
+            if len(selected) < len(dataset.records):
+                dataset = TransferWindows(c['root'], selected, artifact['scales'], duration, stride, not ssl)
             self.datasets[split] = dataset
         self.summary = {split: ds.coverage() for split, ds in self.datasets.items()}
         if subset is not None:
             self.summary['ssl_subset'] = subset
+        if label_budget is not None:
+            self.summary['label_budget'] = label_budget
         if 'train' in self.datasets:
             train = self.datasets['train']
             counts = dict.fromkeys((source_key(record) for record in train.records), 0)
@@ -510,8 +560,13 @@ class TransferDataModule(LightningDataModule):
             sampler = MixtureBatches(ds, c['batch_size'], c['batches_per_epoch'], c['source_alpha'], self.seed, rank, world)
         else:
             sampler = EvaluationBatches(len(ds), c['batch_size'], rank, world)
-        return DataLoader(ds, batch_sampler=sampler, collate_fn=collate, num_workers=c['num_workers'],
-                          pin_memory=True, persistent_workers=c['num_workers'] > 0, generator=loader_generator)
+        # Lightning initializes the process group before the first iterator.
+        # Forking workers afterwards can inherit NCCL state and deadlock.
+        workers = c['num_workers']
+        context = 'spawn' if world > 1 and workers > 0 else None
+        return DataLoader(ds, batch_sampler=sampler, collate_fn=collate, num_workers=workers,
+                          multiprocessing_context=context, pin_memory=True,
+                          persistent_workers=workers > 0, generator=loader_generator)
 
     def train_dataloader(self):
         return self._loader('train')

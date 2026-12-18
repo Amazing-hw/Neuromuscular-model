@@ -1,6 +1,9 @@
 """Split audit, nested session budgets and count-weighted angular metrics."""
 import hashlib
 import math
+from decimal import Decimal
+from itertools import accumulate
+
 import numpy as np
 import torch
 
@@ -70,15 +73,52 @@ def exclude_pose_counterparts(frame):
     return frame
 
 
-def select_sessions(records, fraction, seed):
-    """Exact fraction of session groups (ceil), nested across budgets per seed."""
-    if not 0 < fraction <= 1:
+def _validate_label_fraction(fraction):
+    if type(fraction) not in (int, float) or not 0 < fraction <= 1:
         raise ValueError('label_fraction must be in (0,1]')
+
+
+def recording_key(row):
+    """Canonical recording ID shared by simultaneous wrists."""
+    return str(row['dataset_id']), str(row['subject_id']), str(row['session_id'])
+
+
+def select_sessions(records, fraction, seed, *, session_field='session_id'):
+    """Exact fraction of session groups (ceil), nested across budgets per seed."""
+    _validate_label_fraction(fraction)
     def key(row):
-        return (str(row['dataset_id']), str(row['subject_id']), str(row['session_id']))
+        return (str(row['dataset_id']), str(row['subject_id']), str(row[session_field]))
     groups = sorted({key(r) for r in records}, key=lambda k: hashlib.sha256(f'{seed}:{k}'.encode()).hexdigest())
     keep = set(groups[:max(1, math.ceil(len(groups)*fraction))])
     return [r for r in records if key(r) in keep]
+
+
+def select_user_recordings(records, covered_samples, fraction, seed):
+    """Take the closest nonempty prefix of whole recordings for each train user.
+
+    Durations sum the union of full training windows on each wrist. Hash ranking
+    is independent of both duration and requested dose. Prefixes are nested,
+    with ties going to the smaller prefix. Preserve manifest order on return.
+    """
+    _validate_label_fraction(fraction)
+    if fraction == 1:
+        return records
+    users = {}
+    for row in records:
+        samples = covered_samples.get(row['path'], 0)
+        if samples:
+            key = recording_key(row)
+            blocks = users.setdefault(key[:2], {})
+            blocks[key] = blocks.get(key, 0) + samples
+    keep = set()
+    proportion = Decimal(str(fraction))
+    for blocks in users.values():
+        ranked = sorted(blocks, key=lambda k: hashlib.sha256(f'{seed}:{k}'.encode()).hexdigest())
+        target = proportion * sum(blocks.values())
+        totals = accumulate(blocks[k] for k in ranked)
+        n, _ = min(enumerate(totals, start=1), key=lambda pair: abs(pair[1] - target))
+        keep.update(ranked[:n])
+    return [r for r in records if recording_key(r) in keep]
 
 
 def angular_sums(prediction, target, mask):

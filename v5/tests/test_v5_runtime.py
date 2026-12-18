@@ -1,16 +1,35 @@
 """Check the actual v5 model dimensions on CPU and, when available, CUDA BF16."""
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from semg_fm.pose_transfer.data import TransferDataModule
 from semg_fm.pose_transfer.module import TransferModule
+
+
+@pytest.mark.parametrize('world,workers,method', [(2, 1, 'spawn'), (2, 0, None), (1, 1, None)])
+def test_distributed_loader_start_method(world, workers, method):
+    dm = TransferDataModule(dict(batch_size=2, num_workers=workers, ssl_sampling='full_pass'),
+                            'pretrain', 'all', seed=0)
+    dm.trainer = SimpleNamespace(global_rank=0, world_size=world, current_epoch=0)
+    dm.datasets = {name: range(8) for name in ('train', 'val', 'test')}
+    for split in dm.datasets:
+        loader = dm._loader(split)
+        context = loader.multiprocessing_context
+        assert (context.get_start_method() if context else None) == method
+        assert loader.persistent_workers == bool(workers)
 
 
 @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
     reason='CUDA BF16 device required'))])
-def test_v5_mixed_precision_with_padding(device):
-    cfg = dict(input_frontend='spectral', d_model=256, depth=4, heads=8, patch_samples=40,
-               channel_dim=16, ring_mixing=False, dropout=.1)
+@pytest.mark.parametrize('hybrid', [False, True], ids=['spectral', 'all'])
+def test_v5_mixed_precision_with_padding(device, hybrid):
+    cfg = dict(input_frontend='waveform' if hybrid else 'spectral', d_model=256,
+               depth=4, heads=8, patch_samples=40, channel_dim=16, ring_mixing=False, dropout=.1)
+    if hybrid:
+        cfg.update(spectral_fusion=True, ring_attention=True, multiscale=True)
     torch.manual_seed(49)
     for mode in ('ssl', 'pose'):
         model = TransferModule(cfg, mode=mode, mask_policy='mixed', spectral_target='wide100',

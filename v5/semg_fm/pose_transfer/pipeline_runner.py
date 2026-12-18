@@ -16,6 +16,7 @@ from omegaconf import OmegaConf
 
 from semg_fm.config import aligned_window_samples, validate_devices
 from .validation_selection import _pose_suffix, _rank_candidates
+from .finetuning import pose_schedule, validate_options
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -79,10 +80,14 @@ class StudyRunner:
         if set(training) - {'trainer', 'model', 'optimizer', 'data', 'hidden_dim', 'output_dim', 'objective', 'export_predictions'}:
             raise ValueError('unknown section in training')
         if set(training.get('data', {})) - {'batch_size', 'num_workers', 'batches_per_epoch', 'window_ms', 'stride_ms',
-                'pose_window_ms', 'pose_stride_ms', 'eval_window_ms'}:
+                'pose_window_ms', 'pose_stride_ms', 'eval_window_ms', 'label_seed', 'label_policy', 'external_tasks'}:
             raise ValueError('training.data accepts window and loader settings only')
         if set(training.get('objective', {})) - {'mask_policy', 'mask_ratio', 'spectral_bins', 'block_tokens'}:
             raise ValueError('training.objective accepts shared reconstruction settings only')
+        validate_options(training, self.study)
+        if type(self.study.get('save_element_best', False)) is not bool:
+            raise ValueError('save_element_best must be a boolean')
+        self.reuse_root = Path(cfg['reuse_ssl']) if cfg.get('reuse_ssl') else None
         trainer = training['trainer']
         validate_devices(trainer['devices'])
         if type(trainer['devices']) is not int or trainer.get('num_nodes', 1) != 1:
@@ -115,14 +120,23 @@ class StudyRunner:
                           'input_frontend' in training.get('model', {})):
             raise ValueError('for study.frontends use optimize: false, tune_steps_lrs: [] and omit model.input_frontend')
         self.input_names = frontends or [config.model.get('input_frontend', 'waveform')]
+        if self.study.get('spectral_control'):
+            self.input_names = [*self.input_names, 'spectral']
         for name in self.input_names:
             input_width(name, patch_samples)
+        for flag in ('spectral_fusion', 'ring_attention', 'multiscale'):
+            if type(config.model.get(flag, False)) is not bool:
+                raise ValueError(f'{flag} must be a boolean')
+        if config.model.get('spectral_fusion') and (self.input_names != ['waveform'] or patch_samples != 40):
+            raise ValueError('spectral_fusion requires waveform and 40 samples, without a separate spectral_control')
+        if config.model.get('ring_attention') and config.model.get('ring_mixing'):
+            raise ValueError('ring_attention cannot be combined with ring_mixing')
         ssl_samples = aligned_window_samples('window_ms', config.data.window_ms, patch_samples)
         eval_samples = aligned_window_samples('eval_window_ms', config.data.eval_window_ms, patch_samples)
         pose_samples = aligned_window_samples('pose_window_ms', config.data.pose_window_ms, patch_samples)
         motion_study = self.study.get('motion_study', 'none')
-        if motion_study not in ('none', 'joint', 'factorial'):
-            raise ValueError('motion_study must be none, joint or factorial')
+        if motion_study not in ('none', 'joint', 'factorial', 'delta', 'supervised'):
+            raise ValueError('motion_study must be none, joint, delta, supervised or factorial')
         if motion_study != 'none':
             from .motion_ssl import normalize_horizons
             if (len(frontends) != 1 or target != 'wide100' or self.study['external_fractions'] != [1.]
@@ -148,13 +162,15 @@ class StudyRunner:
             limits.append(self.study['fixed_ssl_steps'])
         if warmup < 0 or min(limits) <= warmup:
             raise ValueError('all fixed update budgets must exceed optimizer.warmup_steps')
+        self.global_batch = trainer['devices'] * config.data.batch_size * trainer['accumulate_grad_batches']
+        self.schedules = {f: pose_schedule(self.study, config, f) for f in self.study['label_fractions']}
         self.identity = {}
         if not plan:
             code = hashlib.sha256()
             # Only inputs and implementation that affect a training job enter its identity.
             for p in [ROOT/'pose_transfer.py', ROOT/'semg_fm/config.py', ROOT/'semg_fm/data/manifest.py',
                       *(Path(__file__).parent/f'{n}.py' for n in ('data','model','module','protocol','release_ranges',
-                                                                'spectral_input','mpf','motion_ssl','pose_loss','rotation'))]:
+                                                                'spectral_input','mpf','motion_ssl','pose_loss','rotation','diagnostics','spacetime'))]:
                 code.update(p.name.encode() + bytes.fromhex(self.digest(p)))
             self.identity = dict(code=code.hexdigest(), manifest=self.digest(self.manifest), prepared=self.digest(self.prepared))
 
@@ -185,6 +201,42 @@ class StudyRunner:
             base /= 'anchored-delta'
         return base
 
+    def verify_imports(self):
+        """Read all requested SSL receipts before dispatching even the scratch control."""
+        objectives = {'joint': ['motion100'], 'factorial': ['wide100', 'motion100'],
+                      'delta': ['wide100']}
+        mode = self.study.get('motion_study')
+        if self.plan or not self.reuse_root or mode not in objectives:
+            raise ValueError('SSL verification requires an explicit import root and a v5 SSL mode')
+        return [self.fit('pretrain', arm, seed, objective=obj, input_frontend=self.input_names[0])
+                for obj in objectives[mode] for arm in 'BCD' for seed in sorted(self.study['seeds'])]
+
+    def import_ssl(self, directory, cfg):
+        """Accept only a complete earlier pipeline job with the expected provenance."""
+        summary = directory / 'fit_summary.json'
+        if not summary.is_file() or not (directory/'pipeline-complete.json').is_file():
+            raise ValueError(f'missing completed SSL run at {directory}')
+        hashes = _read(directory/'pipeline-complete.json')['artifacts']
+        for path in self._artifacts(directory, 'pretrain'):
+            if hashes.get(path.relative_to(directory).as_posix()) != self.digest(path):
+                raise ValueError(f'changed SSL artifact: {path}')
+        saved = _read(directory/'protocol.json')
+        from pose_transfer import _check_ssl_recipe
+        _check_ssl_recipe(saved, cfg)
+        expected = dict(artifact_sha256=self.identity['prepared'], seed=cfg['seed'],
+                        model=cfg['model'], ssl_sampling=cfg['data']['ssl_sampling'],
+                        window_ms=cfg['data']['window_ms'], stride_ms=cfg['data']['stride_ms'])
+        if expected['ssl_sampling'] == 'full_pass':
+            expected['ssl_epochs'] = cfg['ssl_epochs']
+        for key, value in expected.items():
+            if saved.get(key) != value:
+                raise ValueError(f'cannot reuse {directory}: SSL {key} differs')
+        for key in ('mask_policy', 'mask_ratio', 'block_tokens', 'spectral_bins'):
+            if saved['objective'].get(key) != cfg['objective'].get(key):
+                raise ValueError(f'cannot reuse SSL with different {key}')
+        print(f'[import] {directory}', flush=True)
+        return directory
+
     def _artifacts(self, directory, stage):
         if stage == 'evaluate':
             result = _read(directory/'evaluation.json')
@@ -210,6 +262,14 @@ class StudyRunner:
             if self.digest(checkpoint) != summary['best_val_checkpoint_sha256']:
                 raise ValueError(f'validation checkpoint digest mismatch at {directory}')
             paths.append(checkpoint)
+            if self.study.get('save_element_best'):
+                elem = summary['element_best']
+                alt = directory/'checkpoints'/elem['checkpoint']
+                if Path(elem['checkpoint']).name != elem['checkpoint'] or self.digest(alt) != elem['sha256']:
+                    raise ValueError(f'element validation checkpoint digest mismatch at {directory}')
+                paths.append(alt)
+            if (directory/'validation_curve.jsonl').is_file():
+                paths.append(directory/'validation_curve.jsonl')
         elif summary.get('ssl_epochs') != summary.get('verified_epochs'):
             raise ValueError(f'unverified SSL epochs at {directory}')
         return paths
@@ -243,16 +303,19 @@ class StudyRunner:
             objective = 'reconstruction'
         if stage == 'pretrain':
             readout, labels, steps, lr = 'direct', 1., None, None
-        steps = self.study['pose_steps'] if steps is None else steps
-        lr = self.default_lr if lr is None else lr
+        schedule = pose_schedule(self.study, self.base[arm], labels, steps, lr)
+        steps, lr = schedule['steps'], schedule['optimizer']['learning_rate']
         base = self._base_dir(arm, objective, readout, external, fixed, input_frontend)
         run = base/arm/f'seed-{seed}'
         ssl = self._base_dir(arm, objective, 'direct', external, fixed, input_frontend)/arm/f'seed-{seed}'/'ssl'
+        if self.reuse_root and arm != 'A':
+            ssl = self.reuse_root / ssl.relative_to(self.output)
         suffix = _pose_suffix(labels, steps, lr) + ('-delta' if delta else '')
         pose = run/f'pose-{suffix}'
         directory = {'pretrain':ssl, 'finetune':pose, 'evaluate':run/(f'test-{suffix}' + ('-selected' if selection_sha else ''))}[stage]
         if self.plan:
-            print(f'[plan] {stage} {directory}')
+            job = 'import-ssl' if stage == 'pretrain' and self.reuse_root else stage
+            print(f'[plan] {job} {directory}')
             return directory
 
         config = OmegaConf.merge(self.base[arm], {
@@ -269,6 +332,16 @@ class StudyRunner:
             'ssl_epochs':self.study['ssl_epochs'], 'pretrain_steps':self.study['fixed_ssl_steps'],
             'study_check_fixed_budget':fixed, 'experiment':{'finetune_steps':steps},
             'optimizer':{'learning_rate':lr}})
+        if stage == 'pretrain':
+            config.data.label_seed = None
+            config.data.label_policy = 'sessions'
+            config.optimizer.encoder_lr_scale = 1.
+        else:
+            config.save_element_best = self.study.get('save_element_best', False)
+            config.data.batches_per_epoch = schedule['batches']
+            config.optimizer.update(schedule['optimizer'])
+        if arm not in ('C', 'D'):
+            config.data.external_tasks = None
         if input_frontend is not None:
             config.model.input_frontend = input_frontend
         if self.study.get('motion_study', 'none') != 'none':
@@ -286,6 +359,8 @@ class StudyRunner:
             config.objective.forecast_weight = .25
             config.objective.forecast_horizon = 5
         c = OmegaConf.to_container(config, resolve=True)
+        if stage == 'pretrain' and self.reuse_root:
+            return self.import_ssl(directory, c)
         deps = dict(self.identity)
         if stage == 'finetune' and arm != 'A':
             checkpoint = ssl/'checkpoints/last.ckpt'
@@ -372,7 +447,10 @@ class StudyRunner:
         if self.plan:
             print(f'[plan] report {path}')
             return path
-        if kind == 'motion-effects':
+        if kind == 'performance':
+            from .performance import performance_report
+            body = performance_report(inputs)
+        elif kind == 'motion-effects':
             from .motion_comparison import motion_report
             body = motion_report(inputs)
         elif kind == 'input-effects':

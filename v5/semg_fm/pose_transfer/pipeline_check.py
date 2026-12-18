@@ -25,6 +25,8 @@ def check_data(runner):
         from .model import make_mask
         horizons = sorted(study['horizons'])
     report = {'manifest': str(runner.manifest), 'prepared': str(runner.prepared), 'ssl': {}, 'pose': {}}
+    report['global_batch'] = runner.global_batch
+    report['pose_schedules'] = runner.schedules
     report['train_roll_probability'] = {'ssl': runner.ssl_roll, 'pose': runner.pose_roll}
     pools = [('D', 'all', 1.), ('B', 'pose', 1.)]
     pools.extend((f'C/{f:g}', 'external', f) for f in sorted(study['external_fractions']))
@@ -36,7 +38,8 @@ def check_data(runner):
         spectral_examples = {}
         input_examples = {}
         if name == 'D':
-            report.update(index_version=dm.artifact['version'], records=len(dm.artifact['records']),
+            report.update(split_policy=dm.artifact.get('split_policy'), development=dm.artifact.get('development'),
+                          index_version=dm.artifact['version'], records=len(dm.artifact['records']),
                           prepared_sha256=dm.artifact_hash, manifest_sha256=dm.artifact['manifest_sha256'])
             # Sample every source deterministically without enumerating millions of windows.
             for i, (row, _, _) in enumerate(ds.entries):
@@ -46,6 +49,10 @@ def check_data(runner):
                 sample = ds[int(ds.offsets[i])]['emg']
                 if sample.shape != (ds.window, 16) or sample.dtype != torch.float32 or not torch.isfinite(sample).all():
                     raise ValueError(f'invalid normalized SSL sample for {key}')
+                if 'architectures' in study and 'architectures' not in report:
+                    from .architectures import describe, validate_grid
+                    report['architectures'] = {name: describe(base, name, sample)
+                                               for name in validate_grid(runner.cfg)}
                 shapes = {}
                 for kind in runner.input_names:
                     x = sample.unsqueeze(0)
@@ -88,8 +95,12 @@ def check_data(runner):
                     break
         budget = _full_pass_budget(data, base.trainer, len(ds), study['ssl_epochs'])
         updates = study['ssl_epochs'] * budget['updates_per_epoch']
-        if updates <= base.optimizer.warmup_steps:
-            raise ValueError(f'{name}: {updates} SSL updates must exceed warmup_steps={base.optimizer.warmup_steps}')
+        if (updates <= base.optimizer.warmup_steps and not runner.reuse_root
+                and study.get('motion_study') != 'supervised'):
+            raise ValueError(f'{name}: {updates} SSL updates must exceed '
+                             f'training.optimizer.warmup_steps={base.optimizer.warmup_steps}. '
+                             'Check the training pool and batch size. For a tiny smoke test only, '
+                             'use warmup_steps: 0 in a separate configuration.')
         report['ssl'][name] = dict(windows=len(ds), source_windows=dm.summary['source_window_counts'],
                                    full_pass_updates=updates)
         if name == 'D':
@@ -104,7 +115,22 @@ def check_data(runner):
         raise ValueError('B and C do not partition the D training windows')
 
     pose_data = _training_geometry(data, 'finetune')
-    for action in ('finetune', 'evaluate'):
+    report['label_budgets'] = {}
+    for fraction in study['label_fractions']:
+        for label_seed in (study['seeds'] if data.get('label_seed') is None and fraction < 1 else [seed]):
+            dm = TransferDataModule(pose_data, 'finetune', 'pose', label_seed, fraction)
+            dm.setup()
+            budget = dm.summary['label_budget']
+            key = f"{fraction:g}/seed-{budget['label_seed']}"
+            report['label_budgets'][key] = budget
+            if report.get('development'):
+                def eligible_subjects(ds):
+                    return {ds.records[i]['subject_id'] for i, _, _ in ds.entries}
+                trained = eligible_subjects(dm.datasets['train'])
+                val = eligible_subjects(dm.datasets['val'])
+                budget['validation_users_without_labels'] = len(val-trained)
+    actions = ('finetune',) if runner.cfg.get('dev_index') else ('finetune', 'evaluate')
+    for action in actions:
         dm = TransferDataModule(pose_data, action, 'pose', seed, 1.)
         dm.setup()
         for split, ds in dm.datasets.items():

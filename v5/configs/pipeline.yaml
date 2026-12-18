@@ -12,6 +12,10 @@ data:
 
 study:
   motion_study: none
+  spectral_control: false
+  save_element_best: false
+  # These overrides apply only to supervised jobs with label_fraction < 1.
+  low_label_schedule: {}
   # The two v5 templates explicitly enable one-channel rolls in both stages.
   ssl_roll_probability: 0.0
   pose_roll_probability: 0.0
